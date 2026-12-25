@@ -704,12 +704,12 @@
 
     <!-- DISCOVER VIEW -->
     <div id="view-discover" class="view-section active">
-      
+
       <div class="card">
         <div class="card-header">
           <div>
             <h2 class="card-title">1. Active Subscriptions</h2>
-            <div class="card-subtitle">Tap to toggle your streaming platforms</div>
+            <div class="card-subtitle">Tap to toggle your streaming platforms (listed in display priority order)</div>
           </div>
         </div>
         <div class="service-grid" id="servicesGrid"></div>
@@ -805,7 +805,19 @@
   </div>
 
   <script>
-    const ALL_SERVICES = ['Netflix', 'Prime Video', 'Hulu', 'Disney+', 'Peacock', 'Max', 'Apple TV+'];
+    // Exact display priority hierarchy when a title is included on multiple enabled services
+    const SERVICE_PRIORITY = [
+      'Hulu',
+      'Netflix',
+      'Apple TV+',
+      'Disney+',
+      'Prime Video',
+      'Peacock',
+      'Max',
+      'Paramount+'
+    ];
+    const ALL_SERVICES = [...SERVICE_PRIORITY];
+
     const ALL_VIBES = [
       'Traditional Hero Arcs',
       'Classic / Witty Humor',
@@ -833,39 +845,51 @@
     const MODEL_ERROR_COOLDOWN_MS = 90000;
     const MODEL_SLOW_COOLDOWN_MS = 30000;
     const WATCHMODE_REQUEST_TIMEOUT_MS = 4500;
-    const WATCHMODE_TOTAL_BUDGET_MS = 9000;
+    const WATCHMODE_TOTAL_BUDGET_MS = 12000;
     const WATCHMODE_BATCH_SIZE = 4;
-    const WATCHMODE_CACHE_KEY = 'streamMatchWatchmodeCacheV1';
+    // Bumped to V2 so cached records always preserve source type, price, and region for strict filtering
+    const WATCHMODE_CACHE_KEY = 'streamMatchWatchmodeCacheV2';
     const WATCHMODE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
     const WATCHMODE_CACHE_MAX_ENTRIES = 120;
     const MAX_PROMPT_EXCLUSIONS = 60;
     const MAX_STORED_HISTORY = 300;
 
-    const RECOMMENDATION_RESPONSE_SCHEMA = {
-      type: 'ARRAY',
-      items: {
-        type: 'OBJECT',
-        properties: {
-          title: { type: 'STRING' },
-          year: { type: 'STRING' },
-          type: { type: 'STRING' },
-          service: { type: 'STRING' },
-          match_score: { type: 'STRING' },
-          audience_score: { type: 'STRING' },
-          synopsis: { type: 'STRING' },
-          tags: { type: 'ARRAY', items: { type: 'STRING' } },
-          reason: { type: 'STRING' }
-        },
-        required: ['title', 'year', 'type', 'service', 'match_score', 'synopsis', 'tags', 'reason']
-      }
-    };
+    const ALLOWED_SUB_TYPES = new Set(['sub', 'subscription']);
+    const BLOCKED_SOURCE_TYPES = new Set([
+      'rent', 'rental', 'buy', 'purchase', 'addon', 'add-on', 'add_on', 'tve', 'free', 'ppv'
+    ]);
+    const BLOCKED_SOURCE_NAME_PATTERN =
+      /\b(rent|rental|buy|purchase|add[\s-]?on|channel|channels|store|vod|ppv|pay[\s-]?per[\s-]?view|freevee|live\s+tv|via|through)\b|\bon\s+(amazon|prime|apple|hulu|roku|youtube)\b/i;
+    const PRIME_PAID_REASON_PATTERN =
+      /\b(available\s+to\s+rent|for\s+rent|to\s+buy|for\s+purchase|rental\s+fee|paid\s+add[\s-]?on|add[\s-]?on\s+channel|add[\s-]?on\s+subscription|prime\s+(video\s+)?channel|amazon\s+channel)\b/i;
+
+    function buildRecommendationSchema(activeServices) {
+      return {
+        type: 'ARRAY',
+        items: {
+          type: 'OBJECT',
+          properties: {
+            title: { type: 'STRING' },
+            year: { type: 'STRING' },
+            type: { type: 'STRING' },
+            service: { type: 'STRING', enum: activeServices },
+            match_score: { type: 'STRING' },
+            audience_score: { type: 'STRING' },
+            synopsis: { type: 'STRING' },
+            tags: { type: 'ARRAY', items: { type: 'STRING' } },
+            reason: { type: 'STRING' }
+          },
+          required: ['title', 'year', 'type', 'service', 'match_score', 'synopsis', 'tags', 'reason']
+        }
+      };
+    }
 
     const modelCooldownUntil = {};
     let activeSearchController = null;
     let activeSearchRunId = 0;
 
     let state = {
-      services: ['Netflix', 'Prime Video', 'Hulu', 'Disney+', 'Peacock'],
+      services: ['Hulu', 'Netflix', 'Disney+', 'Prime Video', 'Peacock'],
       vibes: ['Traditional Hero Arcs', 'Classic / Witty Humor', 'Grounded Action'],
       mediaType: 'Both',
       likedTitles: ['Top Gun: Maverick', 'Reacher', 'The Gentlemen'],
@@ -899,1051 +923,126 @@
         .replace(/'/g, '&#39;');
     }
 
-    window.onload = function() {
-      loadState();
-      renderServices();
-      renderVibes();
-      renderTags();
-      renderMediaType();
-      renderWatchlist();
-      updateHistoryStatus();
-    };
-
-    function switchTab(tabName) {
-      ['discover', 'watchlist', 'settings'].forEach(t => {
-        document.getElementById(`view-${t}`).classList.toggle('active', t === tabName);
-        document.getElementById(`tab-${t}`).classList.toggle('active', t === tabName);
-      });
-      if (tabName === 'watchlist') renderWatchlist();
+    function getServicePriorityIndex(serviceName) {
+      const idx = SERVICE_PRIORITY.indexOf(serviceName);
+      return idx === -1 ? Infinity : idx;
     }
 
-    function loadState() {
-      const savedGemini = safeStorageGet('geminiKey');
-      const savedWatchmode = safeStorageGet('watchmodeKey');
-      if (savedGemini) document.getElementById('geminiKey').value = savedGemini;
-      if (savedWatchmode) document.getElementById('watchmodeKey').value = savedWatchmode;
-
-      const savedState = safeStorageGet('streamMatchStateV2');
-      if (savedState) {
-        try {
-          const parsed = JSON.parse(savedState);
-          state = { ...state, ...parsed };
-        } catch (e) { console.error(e); }
-      }
-      updateWatchlistBadge();
+    function getPrioritizedActiveServices() {
+      const activeSet = new Set(Array.isArray(state.services) ? state.services : []);
+      return SERVICE_PRIORITY.filter(srv => activeSet.has(srv));
     }
 
-    function saveState() {
-      if (state.seenHistory.length > MAX_STORED_HISTORY) {
-        state.seenHistory = state.seenHistory.slice(-MAX_STORED_HISTORY);
-      }
-      safeStorageSet('streamMatchStateV2', JSON.stringify(state));
-      updateWatchlistBadge();
-      updateHistoryStatus();
-    }
+    // Maps ONLY standard base subscription service names to one of the 8 canonical services.
+    // Explicitly rejects rentals, purchases, Amazon Video storefront, and any add-on channels.
+    function resolveCanonicalBaseService(rawName, options = {}) {
+      if (typeof rawName !== 'string') return null;
+      const cleaned = rawName.trim().replace(/\s+/g, ' ');
+      if (!cleaned) return null;
 
-    function saveApiKeys() {
-      safeStorageSet('geminiKey', document.getElementById('geminiKey').value.trim());
-      safeStorageSet('watchmodeKey', document.getElementById('watchmodeKey').value.trim());
-      const msg = document.getElementById('saveMsg');
-      msg.style.display = 'block';
-      setTimeout(() => msg.style.display = 'none', 3000);
-    }
-
-    function renderServices() {
-      const grid = document.getElementById('servicesGrid');
-      grid.innerHTML = ALL_SERVICES.map(srv => {
-        const isSel = state.services.includes(srv);
-        return `
-          <div class="service-pill ${isSel ? 'selected' : ''}" onclick="toggleService('${srv}')">
-            <span>${escapeHtml(srv)}</span>
-            <span class="service-dot"></span>
-          </div>
-        `;
-      }).join('');
-    }
-
-    function toggleService(srv) {
-      if (state.services.includes(srv)) {
-        state.services = state.services.filter(s => s !== srv);
-      } else {
-        state.services.push(srv);
-      }
-      saveState();
-      renderServices();
-    }
-
-    function setMediaType(type) {
-      state.mediaType = type;
-      saveState();
-      renderMediaType();
-    }
-
-    function renderMediaType() {
-      const buttons = document.querySelectorAll('#mediaTypeRow .type-btn');
-      buttons.forEach(btn => {
-        btn.classList.toggle('selected', btn.innerText === state.mediaType || (state.mediaType === 'Both' && btn.innerText === 'Movies & Series'));
-      });
-    }
-
-    function renderVibes() {
-      const grid = document.getElementById('vibesGrid');
-      grid.innerHTML = ALL_VIBES.map(vibe => {
-        const isSel = state.vibes.includes(vibe);
-        return `<div class="vibe-chip ${isSel ? 'selected' : ''}" onclick="toggleVibe('${vibe}')">${escapeHtml(vibe)}</div>`;
-      }).join('');
-    }
-
-    function toggleVibe(vibe) {
-      if (state.vibes.includes(vibe)) {
-        state.vibes = state.vibes.filter(v => v !== vibe);
-      } else {
-        state.vibes.push(vibe);
-      }
-      saveState();
-      renderVibes();
-    }
-
-    function renderTags() {
-      const likedContainer = document.getElementById('likedTagsList');
-      likedContainer.innerHTML = state.likedTitles.map((t, idx) => `
-        <span class="tag-pill">${escapeHtml(t)} <span class="tag-remove" onclick="removeLikedTag(${idx})">×</span></span>
-      `).join('');
-
-      const dealContainer = document.getElementById('dealbreakerTagsList');
-      dealContainer.innerHTML = state.dealbreakers.map((d, idx) => `
-        <span class="tag-pill dealbreaker">${escapeHtml(d)} <span class="tag-remove" onclick="removeDealbreakerTag(${idx})">×</span></span>
-      `).join('');
-    }
-
-    function addLikedTag() {
-      const input = document.getElementById('likedInput');
-      const val = input.value.trim();
-      if (val && !state.likedTitles.includes(val)) {
-        state.likedTitles.push(val);
-        input.value = '';
-        saveState();
-        renderTags();
-      }
-    }
-
-    function removeLikedTag(idx) {
-      state.likedTitles.splice(idx, 1);
-      saveState();
-      renderTags();
-    }
-
-    function addDealbreakerTag() {
-      const input = document.getElementById('dealbreakerInput');
-      const val = input.value.trim();
-      if (val && !state.dealbreakers.includes(val)) {
-        state.dealbreakers.push(val);
-        input.value = '';
-        saveState();
-        renderTags();
-      }
-    }
-
-    function removeDealbreakerTag(idx) {
-      state.dealbreakers.splice(idx, 1);
-      saveState();
-      renderTags();
-    }
-
-    function updateHistoryStatus() {
-      document.getElementById('historyStatusText').innerText =
-        `${state.seenHistory.length} previously suggested titles excluded from repeats`;
-    }
-
-    function clearSeenHistory() {
-      state.seenHistory = [];
-      saveState();
-    }
-
-    function updateWatchlistBadge() {
-      document.getElementById('watchlistCount').innerText = state.watchlist.length;
-    }
-
-    // Global lookup table so buttons never break on apostrophes or special characters
-    window.cardRegistry = {};
-
-    function openWatchUrl(cardId) {
-      const rec = window.cardRegistry[cardId];
-      if (!rec) return;
-      const safeDirect = typeof rec.watchUrl === 'string' && /^https?:\/\//i.test(rec.watchUrl) ? rec.watchUrl : null;
-      const url = safeDirect || `https://www.google.com/search?q=watch+${encodeURIComponent(rec.title)}+on+${encodeURIComponent(rec.service || '')}`;
-      window.open(url, '_blank', 'noopener,noreferrer');
-    }
-
-    function handlePosterError(imgEl, fallbackLabel) {
-      const placeholder = document.createElement('div');
-      placeholder.className = 'rec-poster';
-      placeholder.innerHTML = `<span style="font-size:1.4rem; color:var(--accent-light);">🎬</span><span style="margin-top:6px;">${escapeHtml(fallbackLabel || 'Title')}</span>`;
-      imgEl.replaceWith(placeholder);
-    }
-
-    function toggleWatchlistById(cardId) {
-      const rec = window.cardRegistry[cardId];
-      if (!rec) return;
-
-      const exists = state.watchlist.some(item => item.title.toLowerCase() === rec.title.toLowerCase());
-      if (exists) {
-        state.watchlist = state.watchlist.filter(item => item.title.toLowerCase() !== rec.title.toLowerCase());
-      } else {
-        state.watchlist.unshift(rec);
-      }
-      saveState();
-      renderWatchlist();
-
-      // Update the button visual state immediately
-      const cardEl = document.getElementById(cardId);
-      if (cardEl) {
-        const btn = cardEl.querySelector('.btn-watchlist');
-        if (btn) {
-          btn.classList.toggle('saved', !exists);
-          btn.innerHTML = !exists ? '✓ In Watchlist' : '＋ Watchlist';
-        }
-      }
-    }
-
-    function dismissRecommendation(cardId) {
-      const rec = window.cardRegistry[cardId];
-      if (rec && !state.seenHistory.some(t => t.toLowerCase() === rec.title.toLowerCase())) {
-        state.seenHistory.push(rec.title);
-        saveState();
-      }
-      const el = document.getElementById(cardId);
-      if (el) el.style.display = 'none';
-    }
-
-    function renderWatchlist() {
-      const container = document.getElementById('watchlistContainer');
-      if (state.watchlist.length === 0) {
-        container.innerHTML = `<div class="empty-state">Your Watchlist is empty. Tap <strong>＋ Watchlist</strong> on any recommendation to save it here.</div>`;
-        return;
+      if (BLOCKED_SOURCE_NAME_PATTERN.test(cleaned)) {
+        return null;
       }
 
-      container.innerHTML = state.watchlist.map((rec, i) => buildCardHtml(rec, `wl-card-${i}`, true)).join('');
-    }
+      const lower = cleaned.toLowerCase();
 
-    function clearWatchlist() {
-      if (confirm('Clear your entire saved Watchlist?')) {
-        state.watchlist = [];
-        saveState();
-        renderWatchlist();
-      }
-    }
-
-    function buildCardHtml(rec, cardId, isWatchlistView = false) {
-      // Store the object safely in memory by ID instead of inside HTML strings
-      window.cardRegistry[cardId] = rec;
-
-      const inWatchlist = state.watchlist.some(item => item.title.toLowerCase() === rec.title.toLowerCase());
-      const tagsHtml = (rec.tags || []).map(t => `<span class="meta-tag">${escapeHtml(t)}</span>`).join('');
-      const typeLabel = rec.type || 'Title';
-      const safePosterUrl = typeof rec.posterUrl === 'string' && /^https?:\/\//i.test(rec.posterUrl) ? rec.posterUrl : null;
-      const posterHtml = safePosterUrl
-        ? `<img src="${escapeHtml(safePosterUrl)}" class="rec-poster" alt="${escapeHtml(rec.title)} Poster" loading="lazy" onerror="handlePosterError(this, '${escapeHtml(typeLabel)}')">`
-        : `<div class="rec-poster"><span style="font-size:1.4rem; color:var(--accent-light);">🎬</span><span style="margin-top:6px;">${escapeHtml(typeLabel)}</span></div>`;
-
-      return `
-        <div class="rec-card" id="${cardId}">
-          ${posterHtml}
-          <div class="rec-content">
-            <div class="rec-top-bar">
-              <div class="badge-group">
-                <span class="service-tag">${escapeHtml(rec.service)}</span>
-                ${rec.verified ? `<span class="verified-tag">✓ Verified Included</span>` : ''}
-              </div>
-              <span class="match-pill">${escapeHtml(rec.match_score || '95%')} Match</span>
-            </div>
-
-            <h3 class="rec-title">${escapeHtml(rec.title)}</h3>
-            <div class="rec-meta">${escapeHtml(rec.year || '')} ${rec.type ? '• ' + escapeHtml(rec.type) : ''} ${rec.audience_score ? '• 👍 ' + escapeHtml(rec.audience_score) + ' Audience' : ''}</div>
-            <p class="rec-synopsis">${escapeHtml(rec.synopsis || '')}</p>
-            <div class="rec-reason-box"><strong>Why it matches:</strong> ${escapeHtml(rec.reason || '')}</div>
-            <div class="rec-tags">${tagsHtml}</div>
-
-            <div class="rec-actions">
-              <button class="btn-action btn-watch" onclick="openWatchUrl('${cardId}')">▶ Watch Now</button>
-              <button class="btn-action btn-watchlist ${inWatchlist ? 'saved' : ''}" onclick="toggleWatchlistById('${cardId}')">
-                ${inWatchlist ? '✓ In Watchlist' : '＋ Watchlist'}
-              </button>
-              ${!isWatchlistView ? `<button class="btn-action btn-dismiss" title="Hide & Never Recommend Again" onclick="dismissRecommendation('${cardId}')">✕</button>` : ''}
-            </div>
-          </div>
-        </div>
-      `;
-    }
-
-    function cancelActiveSearch() {
-      if (activeSearchController) {
-        activeSearchController.abort('user_cancelled');
-      }
-    }
-
-    function createLinkedAbortController(parentSignal, timeoutMs) {
-      const controller = new AbortController();
-      let timedOut = false;
-
-      const onParentAbort = () => controller.abort(parentSignal.reason || 'parent_aborted');
-      if (parentSignal) {
-        if (parentSignal.aborted) {
-          controller.abort(parentSignal.reason || 'parent_aborted');
-        } else {
-          parentSignal.addEventListener('abort', onParentAbort, { once: true });
-        }
+      // Explicitly block standalone "Amazon Video" / "Amazon Instant Video" (rent/buy storefront)
+      if (/^amazon(\s+instant)?\s+video(\s*\(.*\))?$/.test(lower)) {
+        return null;
       }
 
-      let timerId = null;
-      if (timeoutMs > 0) {
-        timerId = setTimeout(() => {
-          timedOut = true;
-          controller.abort('timeout');
-        }, timeoutMs);
+      // 1. Hulu (standard subscription only; block add-ons / bundles with other networks)
+      if (/^hulu(\s+with\s+ads|\s+no\s+ads|\s*\((us|with\s+ads|no\s+ads|ad-supported|ad-free)\))?$/.test(lower)) {
+        return 'Hulu';
       }
 
-      return {
-        signal: controller.signal,
-        abort: (reason) => controller.abort(reason),
-        didTimeout: () => timedOut,
-        cleanup: () => {
-          if (timerId) clearTimeout(timerId);
-          if (parentSignal) parentSignal.removeEventListener('abort', onParentAbort);
-        }
-      };
-    }
-
-    async function fetchJsonWithTimeout(url, options, timeoutMs, parentSignal) {
-      const linked = createLinkedAbortController(parentSignal, timeoutMs);
-      try {
-        const response = await fetch(url, { ...options, signal: linked.signal });
-        const text = await response.text();
-        let json = null;
-        if (text) {
-          try {
-            json = JSON.parse(text);
-          } catch (e) {
-            json = null;
-          }
-        }
-        return {
-          ok: response.ok,
-          status: response.status,
-          headers: response.headers,
-          json,
-          text
-        };
-      } catch (err) {
-        if (linked.didTimeout()) {
-          const timeoutErr = new Error(`Request timed out after ${(timeoutMs / 1000).toFixed(0)}s`);
-          timeoutErr.isTimeout = true;
-          throw timeoutErr;
-        }
-        if (parentSignal && parentSignal.aborted) {
-          const abortErr = new Error('Search cancelled.');
-          abortErr.isUserAbort = parentSignal.reason === 'user_cancelled';
-          abortErr.isAborted = true;
-          throw abortErr;
-        }
-        throw err;
-      } finally {
-        linked.cleanup();
-      }
-    }
-
-    function getOrderedGeminiModels() {
-      const now = Date.now();
-      const healthy = [];
-      const cooling = [];
-      for (const model of GEMINI_MODELS) {
-        const until = modelCooldownUntil[model.id] || 0;
-        if (until > now) {
-          cooling.push({ model, until });
-        } else {
-          healthy.push(model);
-        }
-      }
-      cooling.sort((a, b) => a.until - b.until);
-      return [...healthy, ...cooling.map(c => c.model)];
-    }
-
-    function markModelCooldown(modelId, durationMs) {
-      const until = Date.now() + durationMs;
-      if ((modelCooldownUntil[modelId] || 0) < until) {
-        modelCooldownUntil[modelId] = until;
-      }
-    }
-
-    function isFatalGeminiError(err) {
-      if (!err) return false;
-      if (err.isUserAbort || err.isFatal) return true;
-      const status = err.status;
-      if (status === 401 || status === 403) return true;
-      const msg = (err.message || '').toLowerCase();
-      return (
-        msg.includes('api key not valid') ||
-        msg.includes('api_key_invalid') ||
-        msg.includes('invalid api key') ||
-        msg.includes('permission denied') ||
-        msg.includes('billing') ||
-        msg.includes('unregistered callers')
-      );
-    }
-
-    function parseGeminiCandidates(data) {
-      if (data?.promptFeedback?.blockReason) {
-        throw new Error(`Request blocked by safety filter (${data.promptFeedback.blockReason}).`);
+      // 2. Netflix
+      if (/^netflix(\s+(basic|standard)\s+with\s+ads|\s+with\s+ads|\s*\(.*\))?$/.test(lower)) {
+        return 'Netflix';
       }
 
-      const candidate = data?.candidates?.[0];
-      const parts = candidate?.content?.parts || [];
-      // Skip model thinking parts so reasoning text never breaks JSON parsing
-      const textParts = parts
-        .filter(p => !p.thought && typeof p.text === 'string')
-        .map(p => p.text);
-
-      let rawText = textParts.join('').trim();
-      if (!rawText) {
-        const reason = candidate?.finishReason ? ` (${candidate.finishReason})` : '';
-        throw new Error(`AI returned an empty response${reason}.`);
+      // 3. Apple TV+ (block plain "Apple TV" rent/buy storefront unless already verified as type=sub)
+      if (/^apple\s*tv(\+|(\s+plus))(\s*\(.*\))?$/.test(lower)) {
+        return 'Apple TV+';
+      }
+      if (options.verifiedSubType && /^apple\s*tv(\s*\(us\))?$/.test(lower)) {
+        return 'Apple TV+';
       }
 
-      rawText = rawText.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
-
-      let parsed;
-      try {
-        parsed = JSON.parse(rawText);
-      } catch (firstErr) {
-        const start = rawText.indexOf('[');
-        const end = rawText.lastIndexOf(']');
-        if (start !== -1 && end > start) {
-          parsed = JSON.parse(rawText.slice(start, end + 1));
-        } else {
-          throw new Error('AI returned malformed JSON.');
-        }
+      // 4. Disney+
+      if (/^disney(\+|(\s+plus))(\s+with\s+ads|\s*\(.*\))?$/.test(lower)) {
+        return 'Disney+';
       }
 
-      const list = Array.isArray(parsed)
-        ? parsed
-        : (Array.isArray(parsed?.recommendations) ? parsed.recommendations : (Array.isArray(parsed?.items) ? parsed.items : null));
-
-      if (!list || list.length === 0) {
-        throw new Error('AI returned no recommendations.');
+      // 5. Prime Video (ONLY standard included Prime Video subscription — never Amazon Video or channels)
+      if (/^(amazon\s+)?prime(\s+video)?(\s+with\s+ads|\s*\((us|with\s+ads|included|sub)\))?$/.test(lower)) {
+        return 'Prime Video';
       }
 
-      const normalized = list
-        .filter(item => item && typeof item.title === 'string' && item.title.trim().length > 0)
-        .map(item => ({
-          title: item.title.trim(),
-          year: item.year ? String(item.year).trim() : '',
-          type: item.type ? String(item.type).trim() : 'Title',
-          service: item.service ? String(item.service).trim() : state.services[0],
-          match_score: item.match_score ? String(item.match_score).trim() : '94%',
-          audience_score: item.audience_score ? String(item.audience_score).trim() : '',
-          synopsis: item.synopsis ? String(item.synopsis).trim() : '',
-          tags: Array.isArray(item.tags) ? item.tags.slice(0, 4).map(t => String(t).trim()).filter(Boolean) : [],
-          reason: item.reason ? String(item.reason).trim() : ''
-        }));
-
-      if (normalized.length === 0) {
-        throw new Error('AI returned recommendations without valid titles.');
-      }
-      return normalized;
-    }
-
-    async function requestSingleGeminiModel(model, promptText, geminiKey, parentSignal, useCompatFallback = false) {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model.id)}:generateContent?key=${encodeURIComponent(geminiKey)}`;
-      const maxOutputTokens = model.maxOutputTokens || 4096;
-
-      const generationConfig = useCompatFallback
-        ? {
-            responseMimeType: 'application/json',
-            maxOutputTokens
-          }
-        : {
-            responseMimeType: 'application/json',
-            responseSchema: RECOMMENDATION_RESPONSE_SCHEMA,
-            maxOutputTokens,
-            ...(model.thinkingLevel ? { thinkingConfig: { thinkingLevel: model.thinkingLevel } } : {})
-          };
-
-      const res = await fetchJsonWithTimeout(
-        url,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            contents: [{ role: 'user', parts: [{ text: promptText }] }],
-            generationConfig
-          })
-        },
-        model.timeoutMs,
-        parentSignal
-      );
-
-      if (!res.ok || res.json?.error) {
-        const apiMessage = res.json?.error?.message || `HTTP ${res.status}`;
-        const err = new Error(apiMessage);
-        err.status = res.status;
-
-        // If a model rejects thinkingConfig or responseSchema with HTTP 400, retry once with a minimal config
-        if (res.status === 400 && !useCompatFallback && !isFatalGeminiError(err)) {
-          console.warn(`Model ${model.id} rejected advanced config (${apiMessage}); retrying with standard JSON mode.`);
-          return requestSingleGeminiModel(model, promptText, geminiKey, parentSignal, true);
-        }
-
-        if (res.status === 429) {
-          const retryAfterSec = parseInt(res.headers?.get('Retry-After') || '', 10);
-          err.cooldownMs = Number.isFinite(retryAfterSec)
-            ? Math.min(Math.max(retryAfterSec * 1000, 15000), 180000)
-            : MODEL_ERROR_COOLDOWN_MS;
-        }
-        throw err;
+      // 6. Peacock
+      if (/^peacock(\s+premium(\s+plus)?|\s+plus|\s*\(.*\))?$/.test(lower)) {
+        return 'Peacock';
       }
 
-      const candidates = parseGeminiCandidates(res.json);
-      return { candidates, modelId: model.id };
-    }
-
-    async function racePrimaryAndHedge(primaryModel, hedgeModel, promptText, geminiKey, parentSignal, onStatus) {
-      const primaryLinked = createLinkedAbortController(parentSignal, 0);
-      const hedgeLinked = createLinkedAbortController(parentSignal, 0);
-
-      let hedgeTimer = null;
-      let hedgeStarted = false;
-
-      return new Promise((resolve, reject) => {
-        let settled = false;
-        let pendingCount = 1;
-        let lastNonFatalError = null;
-
-        const finishSuccess = (result, loserController, slowModelId) => {
-          if (settled) return;
-          settled = true;
-          if (hedgeTimer) clearTimeout(hedgeTimer);
-          if (loserController) loserController.abort('race_lost');
-          if (slowModelId) markModelCooldown(slowModelId, MODEL_SLOW_COOLDOWN_MS);
-          primaryLinked.cleanup();
-          hedgeLinked.cleanup();
-          resolve(result);
-        };
-
-        const finishFatal = (err) => {
-          if (settled) return;
-          settled = true;
-          if (hedgeTimer) clearTimeout(hedgeTimer);
-          primaryLinked.abort('fatal_error');
-          hedgeLinked.abort('fatal_error');
-          primaryLinked.cleanup();
-          hedgeLinked.cleanup();
-          reject(err);
-        };
-
-        const checkAllFailed = () => {
-          if (settled) return;
-          if (pendingCount === 0) {
-            settled = true;
-            if (hedgeTimer) clearTimeout(hedgeTimer);
-            primaryLinked.cleanup();
-            hedgeLinked.cleanup();
-            reject(lastNonFatalError || new Error('Primary and backup AI attempts failed.'));
-          }
-        };
-
-        const startHedge = (statusText) => {
-          if (settled || hedgeStarted || !hedgeModel) return;
-          hedgeStarted = true;
-          pendingCount++;
-          onStatus(statusText);
-
-          requestSingleGeminiModel(hedgeModel, promptText, geminiKey, hedgeLinked.signal)
-            .then(result => finishSuccess(result, primaryLinked, primaryModel.id))
-            .catch(err => {
-              pendingCount--;
-              if (settled) return;
-              if (isFatalGeminiError(err) || (parentSignal && parentSignal.aborted)) {
-                finishFatal(err);
-                return;
-              }
-              markModelCooldown(hedgeModel.id, err.cooldownMs || MODEL_ERROR_COOLDOWN_MS);
-              console.warn(`Backup model ${hedgeModel.id} failed:`, err.message);
-              lastNonFatalError = err;
-              checkAllFailed();
-            });
-        };
-
-        onStatus(`Finding matches with fast AI (${primaryModel.id})...`);
-
-        // If the primary model is slow past HEDGE_DELAY_MS, launch a backup model in parallel
-        if (hedgeModel) {
-          hedgeTimer = setTimeout(() => {
-            startHedge(`Slow response — racing backup AI (${hedgeModel.id})...`);
-          }, HEDGE_DELAY_MS);
-        }
-
-        requestSingleGeminiModel(primaryModel, promptText, geminiKey, primaryLinked.signal)
-          .then(result => finishSuccess(result, hedgeStarted ? hedgeLinked : null, null))
-          .catch(err => {
-            pendingCount--;
-            if (settled) return;
-            if (hedgeTimer) clearTimeout(hedgeTimer);
-
-            if (isFatalGeminiError(err) || (parentSignal && parentSignal.aborted)) {
-              finishFatal(err);
-              return;
-            }
-
-            markModelCooldown(primaryModel.id, err.cooldownMs || MODEL_ERROR_COOLDOWN_MS);
-            console.warn(`Primary model ${primaryModel.id} failed:`, err.message);
-            lastNonFatalError = err;
-
-            // Primary failed fast -> launch hedge immediately instead of waiting
-            if (hedgeModel && !hedgeStarted) {
-              startHedge(`Primary AI busy — switching to backup (${hedgeModel.id})...`);
-            } else {
-              checkAllFailed();
-            }
-          });
-      });
-    }
-
-    async function callGeminiWithResilience(promptText, geminiKey, parentSignal, onStatus) {
-      const models = getOrderedGeminiModels();
-      let lastError = null;
-
-      // Step 1: Run top model with automatic hedged failover to #2 if slow or busy
-      try {
-        return await racePrimaryAndHedge(models[0], models[1], promptText, geminiKey, parentSignal, onStatus);
-      } catch (err) {
-        if (isFatalGeminiError(err) || (parentSignal && parentSignal.aborted)) throw err;
-        lastError = err;
+      // 7. Max
+      if (/^(hbo\s+)?max(\s+with\s+ads|\s+ad-free|\s+ultimate|\s*\((us|with\s+ads|ad-free)\))?$/.test(lower)) {
+        return 'Max';
       }
 
-      // Step 2: Try any remaining models sequentially with bounded timeouts
-      for (let i = 2; i < models.length; i++) {
-        if (parentSignal && parentSignal.aborted) {
-          const abortErr = new Error('Search cancelled.');
-          abortErr.isUserAbort = parentSignal.reason === 'user_cancelled';
-          throw abortErr;
-        }
-        const model = models[i];
-        onStatus(`Backup busy — trying fallback AI (${model.id})...`);
-        try {
-          return await requestSingleGeminiModel(model, promptText, geminiKey, parentSignal);
-        } catch (err) {
-          if (isFatalGeminiError(err) || (parentSignal && parentSignal.aborted)) throw err;
-          markModelCooldown(model.id, err.cooldownMs || MODEL_ERROR_COOLDOWN_MS);
-          console.warn(`Fallback model ${model.id} failed:`, err.message);
-          lastError = err;
-        }
+      // 8. Paramount+
+      if (/^paramount(\+|(\s+plus))(\s+essential|\s+with\s+showtime|\s*\(.*\))?$/.test(lower)) {
+        return 'Paramount+';
       }
 
-      throw new Error(lastError?.message || 'All Gemini models are currently busy or timed out. Please try again in a moment.');
-    }
-
-    // ---- Watchmode cache & parallel verification ----
-
-    function loadWatchmodeCache() {
-      const raw = safeStorageGet(WATCHMODE_CACHE_KEY);
-      if (!raw) return {};
-      try {
-        const parsed = JSON.parse(raw);
-        const now = Date.now();
-        const pruned = {};
-        for (const [k, v] of Object.entries(parsed)) {
-          if (v && typeof v.ts === 'number' && (now - v.ts) < WATCHMODE_CACHE_TTL_MS) {
-            pruned[k] = v;
-          }
-        }
-        return pruned;
-      } catch (e) {
-        return {};
-      }
-    }
-
-    function saveWatchmodeCache(cacheObj) {
-      const entries = Object.entries(cacheObj);
-      if (entries.length > WATCHMODE_CACHE_MAX_ENTRIES) {
-        entries.sort((a, b) => (b[1]?.ts || 0) - (a[1]?.ts || 0));
-        cacheObj = Object.fromEntries(entries.slice(0, WATCHMODE_CACHE_MAX_ENTRIES));
-      }
-      safeStorageSet(WATCHMODE_CACHE_KEY, JSON.stringify(cacheObj));
-    }
-
-    function matchUserService(sourceName, userServices) {
-      const sName = (sourceName || '').toLowerCase();
-      for (const userSrv of userServices) {
-        const key = userSrv.toLowerCase();
-        if (key === 'prime video') {
-          if (sName.includes('prime') || sName.includes('amazon')) return userSrv;
-        } else if (key === 'apple tv+') {
-          if (sName.includes('apple tv') || sName.includes('apple')) return userSrv;
-        } else if (key === 'max') {
-          if (sName === 'max' || sName.includes('hbo') || /\bmax\b/.test(sName)) return userSrv;
-        } else if (key === 'disney+') {
-          if (sName.includes('disney')) return userSrv;
-        } else if (sName.includes(key)) {
-          return userSrv;
-        }
-      }
       return null;
     }
 
-    function pickBestWatchmodeTitleResult(results, rec) {
-      if (!Array.isArray(results) || results.length === 0) return null;
-      const wantSeries = /series|tv|show/i.test(rec.type || '');
-      const wantMovie = /movie|film/i.test(rec.type || '');
-      const recYear = parseInt(rec.year, 10);
-      const recTitleLower = (rec.title || '').toLowerCase();
+    function isValidSubscriptionWatchmodeSource(src) {
+      if (!src || typeof src !== 'object') return false;
+      const rawType = String(src.type || '').trim().toLowerCase();
+      if (!rawType || BLOCKED_SOURCE_TYPES.has(rawType) || !ALLOWED_SUB_TYPES.has(rawType)) {
+        return false;
+      }
 
-      let best = results[0];
-      let bestScore = -1;
-
-      for (const r of results.slice(0, 6)) {
-        let score = 0;
-        if ((r.name || '').toLowerCase() === recTitleLower) score += 4;
-        if (wantSeries && r.type && r.type.includes('tv')) score += 3;
-        if (wantMovie && r.type === 'movie') score += 3;
-        if (Number.isFinite(recYear) && r.year && Math.abs(r.year - recYear) <= 1) score += 2;
-        if (score > bestScore) {
-          bestScore = score;
-          best = r;
+      // Strictly block any priced source (rent/buy/add-on fee)
+      if (src.price !== null && src.price !== undefined && src.price !== '') {
+        const numericPrice = Number(src.price);
+        if (Number.isFinite(numericPrice) && numericPrice > 0) {
+          return false;
         }
       }
-      return best;
+
+      // Keep US catalog sources when region metadata is present
+      if (src.region && String(src.region).trim().toUpperCase() !== 'US') {
+        return false;
+      }
+
+      const rawName = String(src.name || '').trim();
+      if (!rawName || BLOCKED_SOURCE_NAME_PATTERN.test(rawName)) {
+        return false;
+      }
+
+      return true;
     }
 
-    async function lookupWatchmodeTitle(rec, watchmodeKey, budgetSignal, cache) {
-      const cacheKey = `${rec.title.toLowerCase().trim()}|${(rec.type || '').toLowerCase().trim()}`;
-      const cached = cache[cacheKey];
+    // Evaluates ALL valid subscription sources for a title and returns the highest-priority enabled service
+    function selectBestActiveWatchmodeSource(sources, activeServices) {
+      if (!Array.isArray(sources) || sources.length === 0) return null;
+      const activeSet = new Set(activeServices);
 
-      let detailsData = null;
-      if (cached) {
-        detailsData = cached.data;
-      } else {
-        const searchUrl = `https://api.watchmode.com/v1/search/?apiKey=${encodeURIComponent(watchmodeKey)}&search_field=name&search_value=${encodeURIComponent(rec.title)}`;
-        const sRes = await fetchJsonWithTimeout(searchUrl, {}, WATCHMODE_REQUEST_TIMEOUT_MS, budgetSignal);
+      let best = null;
+      let bestPriority = Infinity;
 
-        if (sRes.status === 401 || sRes.status === 402 || sRes.status === 403) {
-          const err = new Error('Watchmode API key invalid or quota exceeded.');
-          err.watchmodeFatal = true;
-          throw err;
-        }
-        if (sRes.status === 429) {
-          const err = new Error('Watchmode rate limit reached.');
-          err.watchmodeFatal = true;
-          throw err;
-        }
-        if (!sRes.ok || !sRes.json) {
-          throw new Error(`Watchmode search failed (HTTP ${sRes.status})`);
-        }
+      for (const src of sources) {
+        if (!isValidSubscriptionWatchmodeSource(src)) continue;
+        const canonical = resolveCanonicalBaseService(src.name, { verifiedSubType: true });
+        if (!canonical || !activeSet.has(canonical)) continue;
 
-        const bestMatch = pickBestWatchmodeTitleResult(sRes.json.title_results, rec);
-        if (!bestMatch) {
-          cache[cacheKey] = { ts: Date.now(), data: null };
-          return null;
-        }
-
-        const detailsUrl = `https://api.watchmode.com/v1/title/${encodeURIComponent(bestMatch.id)}/details/?apiKey=${encodeURIComponent(watchmodeKey)}&append_to_response=sources`;
-        const dRes = await fetchJsonWithTimeout(detailsUrl, {}, WATCHMODE_REQUEST_TIMEOUT_MS, budgetSignal);
-
-        if (dRes.status === 401 || dRes.status === 402 || dRes.status === 403 || dRes.status === 429) {
-          const err = new Error(dRes.status === 429 ? 'Watchmode rate limit reached.' : 'Watchmode API quota reached.');
-          err.watchmodeFatal = true;
-          throw err;
-        }
-        if (!dRes.ok || !dRes.json) {
-          throw new Error(`Watchmode details failed (HTTP ${dRes.status})`);
-        }
-
-        detailsData = {
-          poster: dRes.json.poster || null,
-          year: dRes.json.year ? String(dRes.json.year) : null,
-          sources: Array.isArray(dRes.json.sources)
-            ? dRes.json.sources
-                .filter(src => src && src.type === 'sub')
-                .map(src => ({ name: src.name || '', web_url: src.web_url || '' }))
-            : []
-        };
-        cache[cacheKey] = { ts: Date.now(), data: detailsData };
-      }
-
-      if (!detailsData) return null;
-
-      for (const src of (detailsData.sources || [])) {
-        const matchedService = matchUserService(src.name, state.services);
-        if (matchedService) {
-          return {
-            ...rec,
-            service: matchedService,
-            watchUrl: src.web_url || rec.watchUrl || null,
-            posterUrl: detailsData.poster || null,
-            year: detailsData.year || rec.year,
-            verified: true
+        const priority = getServicePriorityIndex(canonical);
+        if (priority < bestPriority) {
+          bestPriority = priority;
+          best = {
+            service: canonical,
+            web_url: typeof src.web_url === 'string' && /^https?:\/\//i.test(src.web_url) ? src.web_url : null
           };
-        }
-      }
-      return null;
-    }
-
-    async function verifyWithWatchmode(candidates, watchmodeKey, parentSignal, onStatus) {
-      const budget = createLinkedAbortController(parentSignal, WATCHMODE_TOTAL_BUDGET_MS);
-      const cache = loadWatchmodeCache();
-      let cacheModified = false;
-      const verifiedPicks = [];
-      let notice = null;
-
-      try {
-        for (let offset = 0; offset < candidates.length && verifiedPicks.length < 4; offset += WATCHMODE_BATCH_SIZE) {
-          if (budget.signal.aborted) {
-            if (budget.didTimeout()) {
-              notice = 'Watchmode verification timed out — showing fast AI matches.';
-            }
-            break;
-          }
-
-          const batch = candidates.slice(offset, offset + WATCHMODE_BATCH_SIZE);
-          const batchNum = Math.floor(offset / WATCHMODE_BATCH_SIZE) + 1;
-          onStatus(
-            batchNum === 1
-              ? `Verifying ${batch.length} titles in parallel via Watchmode...`
-              : `Checking ${batch.length} backup titles in parallel via Watchmode...`
-          );
-
-          const results = await Promise.allSettled(
-            batch.map(async (rec) => {
-              const beforeKeys = Object.keys(cache).length;
-              const verified = await lookupWatchmodeTitle(rec, watchmodeKey, budget.signal, cache);
-              if (Object.keys(cache).length !== beforeKeys) cacheModified = true;
-              return verified;
-            })
-          );
-
-          if (parentSignal && parentSignal.aborted) {
-            const abortErr = new Error('Search cancelled.');
-            abortErr.isUserAbort = parentSignal.reason === 'user_cancelled';
-            throw abortErr;
-          }
-
-          let fatalMsg = null;
-          let networkErrorCount = 0;
-
-          for (const outcome of results) {
-            if (outcome.status === 'fulfilled' && outcome.value) {
-              if (verifiedPicks.length < 4) {
-                verifiedPicks.push(outcome.value);
-              }
-            } else if (outcome.status === 'rejected') {
-              const err = outcome.reason;
-              if (err?.watchmodeFatal) {
-                fatalMsg = err.message;
-              } else {
-                networkErrorCount++;
-                console.warn('Watchmode check skipped:', err?.message || err);
-              }
-            }
-          }
-
-          if (fatalMsg) {
-            notice = `${fatalMsg} Showing fast AI matches instead.`;
-            break;
-          }
-
-          if (budget.didTimeout()) {
-            notice = 'Watchmode took too long — showing available results without waiting.';
-            break;
-          }
-
-          // Circuit breaker: if every call in a full batch failed (e.g., CORS / outage), stop immediately
-          if (networkErrorCount === batch.length && batch.length > 0) {
-            notice = 'Watchmode could not be reached from this browser — showing fast AI matches instead.';
-            break;
-          }
-        }
-      } finally {
-        budget.cleanup();
-        if (cacheModified) saveWatchmodeCache(cache);
-      }
-
-      if (verifiedPicks.length >= 4) {
-        return { picks: verifiedPicks.slice(0, 4), notice };
-      }
-
-      // Top up with top unverified AI candidates so the user always gets 4 crisp picks
-      const verifiedTitleSet = new Set(verifiedPicks.map(p => p.title.toLowerCase()));
-      const unverifiedFill = candidates.filter(c => !verifiedTitleSet.has(c.title.toLowerCase()));
-      const picks = [...verifiedPicks, ...unverifiedFill].slice(0, 4);
-
-      if (!notice && verifiedPicks.length === 0) {
-        notice = 'Watchmode could not confirm exact catalog matches right now — showing top AI picks.';
-      }
-      return { picks, notice };
-    }
-
-    async function getRecommendations() {
-      const geminiKey = document.getElementById('geminiKey').value.trim() || (safeStorageGet('geminiKey') || '').trim();
-      const watchmodeKey = document.getElementById('watchmodeKey').value.trim() || (safeStorageGet('watchmodeKey') || '').trim();
-
-      if (!geminiKey) {
-        alert("Please paste your Gemini API Key in the Settings tab first.");
-        switchTab('settings');
-        return;
-      }
-
-      if (state.services.length === 0) {
-        alert("Please select at least one active streaming service.");
-        return;
-      }
-
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-        document.getElementById('resultsContainer').innerHTML = `
-          <div class="card" style="border-left: 4px solid var(--danger);">
-            <h3 style="margin-top:0; color: var(--danger);">You Appear Offline</h3>
-            <p style="font-size: 0.9rem;">Please check your internet connection and try again.</p>
-            <button class="btn-retry" onclick="getRecommendations()">↻ Try Again</button>
-          </div>
-        `;
-        return;
-      }
-
-      // Cancel any in-flight search cleanly before starting a new one
-      if (activeSearchController) {
-        activeSearchController.abort('superseded');
-      }
-      const controller = new AbortController();
-      activeSearchController = controller;
-      const runId = ++activeSearchRunId;
-
-      const searchBtn = document.getElementById('searchBtn');
-      const loader = document.getElementById('loader');
-      const loaderText = document.getElementById('loaderText');
-      const loaderMeta = document.getElementById('loaderMeta');
-      const resultsContainer = document.getElementById('resultsContainer');
-
-      const startedAt = performance.now();
-      let elapsedTimer = null;
-
-      const updateStatus = (text) => {
-        if (runId === activeSearchRunId) {
-          loaderText.innerText = text;
-        }
-      };
-
-      searchBtn.disabled = true;
-      loader.style.display = 'block';
-      loaderText.innerText = 'Preparing your taste profile...';
-      loaderMeta.innerText = 'Elapsed: 0.0s';
-      resultsContainer.innerHTML = '';
-
-      elapsedTimer = setInterval(() => {
-        if (runId === activeSearchRunId) {
-          const secs = ((performance.now() - startedAt) / 1000).toFixed(1);
-          loaderMeta.innerText = `Elapsed: ${secs}s`;
-        }
-      }, 100);
-
-      // Full client-side exclusion set guarantees zero repeats; prompt uses a bounded recent subset to stay fast
-      const fullExcludedSet = new Set(
-        [
-          ...state.seenHistory,
-          ...state.watchlist.map(w => w.title),
-          ...state.likedTitles
-        ].map(t => String(t).toLowerCase().trim())
-      );
-
-      const promptExcludedTitles = Array.from(new Set([
-        ...state.seenHistory.slice(-MAX_PROMPT_EXCLUSIONS),
-        ...state.watchlist.slice(0, 20).map(w => w.title),
-        ...state.likedTitles.slice(0, 15)
-      ]));
-
-      // Request small buffer (6 without Watchmode, 8 with Watchmode) for speed + zero-repeat resilience
-      const candidateCount = watchmodeKey ? 8 : 6;
-
-      const promptText = [
-        'Recommend streaming titles with strong audience approval (Rotten Tomatoes Audience Score > 75%).',
-        `SUBSCRIPTIONS (base included only, no paid rentals): ${state.services.join(', ')}`,
-        `FORMAT: ${state.mediaType}`,
-        `ANCHOR FAVORITES: ${state.likedTitles.join(', ') || 'High quality entertainment'}`,
-        `VIBES: ${state.vibes.join(', ') || 'Any'}`,
-        `STRICT DEALBREAKERS (exclude): ${state.dealbreakers.join(', ') || 'None'}`,
-        `DO NOT RECOMMEND ANY OF THESE TITLES: ${promptExcludedTitles.join(', ') || 'None'}`,
-        `Return exactly ${candidateCount} distinct recommendations as a JSON array.`,
-        'Keep synopsis and reason concise (1 crisp sentence each) and tags to 3 short words.'
-      ].join('\n');
-
-      try {
-        const aiResult = await callGeminiWithResilience(promptText, geminiKey, controller.signal, updateStatus);
-
-        // Secondary client-side filter against full exclusion history
-        let candidates = aiResult.candidates.filter(c => !fullExcludedSet.has(c.title.toLowerCase().trim()));
-        if (candidates.length === 0) {
-          candidates = aiResult.candidates;
-        }
-
-        let finalPicks = [];
-        let statusNotice = null;
-
-        if (watchmodeKey) {
-          const verified = await verifyWithWatchmode(candidates, watchmodeKey, controller.signal, updateStatus);
-          finalPicks = verified.picks;
-          statusNotice = verified.notice;
-        } else {
-          finalPicks = candidates.slice(0, 4);
-        }
-
-        if (runId !== activeSearchRunId) return;
-
-        // Log newly displayed picks into seenHistory so the next run won't repeat them
-        finalPicks.forEach(pick => {
-          if (!state.seenHistory.some(t => t.toLowerCase() === pick.title.toLowerCase())) {
-            state.seenHistory.push(pick.title);
-          }
-        });
-        saveState();
-
-        const elapsedSecs = ((performance.now() - startedAt) / 1000).toFixed(1);
-        let html = `
-          <div class="results-header">
-            <div>
-              <h2 class="card-title">Fresh Matches For You (${finalPicks.length})</h2>
-              <div class="results-meta">Loaded in ${elapsedSecs}s via ${escapeHtml(aiResult.modelId)}</div>
-            </div>
-            <button class="link-btn" onclick="getRecommendations()">↻ Load 4 Different Titles</button>
-          </div>
-        `;
-        if (statusNotice) {
-          html += `<div class="status-banner">${escapeHtml(statusNotice)}</div>`;
-        }
-        html += finalPicks.map((rec, idx) => buildCardHtml(rec, `rec-card-${idx}`, false)).join('');
-        resultsContainer.innerHTML = html;
-
-      } catch (err) {
-        if (runId !== activeSearchRunId) return;
-        if (err?.isUserAbort || controller.signal.reason === 'user_cancelled') {
-          resultsContainer.innerHTML = `
-            <div class="status-banner">Search cancelled. Tap <strong>Generate Fresh Matches</strong> whenever you're ready.</div>
-          `;
-          return;
-        }
-        console.error(err);
-        resultsContainer.innerHTML = `
-          <div class="card" style="border-left: 4px solid var(--danger);">
-            <h3 style="margin-top:0; color: var(--danger);">Recommendation Error</h3>
-            <p style="font-size: 0.9rem;">${escapeHtml(err.message || 'Unable to fetch recommendations right now.')}</p>
-            <button class="btn-retry" onclick="getRecommendations()">↻ Try Again</button>
-          </div>
-        `;
-      } finally {
-        if (elapsedTimer) clearInterval(elapsedTimer);
-        if (runId === activeSearchRunId) {
-          activeSearchController = null;
-          searchBtn.disabled = false;
-          loader.style.display = 'none';
-        }
-      }
-    }
-  </script>
-</body>
-</html>
+        } else if (priority === bestPriority && best && !best
