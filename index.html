@@ -148,6 +148,7 @@
       justify-content: space-between;
       align-items: center;
       margin-bottom: 14px;
+      gap: 10px;
     }
 
     .card-title {
@@ -338,6 +339,53 @@
       cursor: pointer;
     }
 
+    /* Find Tab Search Box & Config Bar */
+    .find-config-bar {
+      background-color: var(--surface-dark);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      margin-bottom: 16px;
+      font-size: 0.78rem;
+      color: var(--text-muted);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .find-config-bar strong {
+      color: var(--text-main);
+    }
+
+    .find-search-row {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+
+    .find-search-row .text-input {
+      margin-bottom: 0;
+      flex: 1;
+    }
+
+    .btn-clear-search {
+      background-color: var(--surface-dark);
+      color: var(--text-muted);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0 14px;
+      font-size: 0.85rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    .btn-clear-search:hover {
+      border-color: #666;
+      color: var(--text-main);
+    }
+
     /* Primary CTA Button */
     .btn-primary {
       background: linear-gradient(135deg, var(--accent-green) 0%, #008f42 100%);
@@ -397,6 +445,7 @@
       justify-content: space-between;
       align-items: center;
       margin: 24px 0 14px 0;
+      gap: 10px;
     }
 
     .rec-card {
@@ -658,7 +707,7 @@
 
     @keyframes spin { to { transform: rotate(360deg); } }
 
-    /* Inputs inside Settings */
+    /* Inputs inside Settings & Find */
     .text-input {
       width: 100%;
       padding: 12px;
@@ -677,6 +726,8 @@
     }
 
     @media (max-width: 520px) {
+      .nav-tabs { width: 100%; justify-content: space-between; }
+      .tab-btn { flex: 1; justify-content: center; padding: 8px 6px; font-size: 0.78rem; gap: 4px; }
       .rec-card { flex-direction: column; }
       .rec-poster { width: 100%; height: 180px; }
     }
@@ -692,6 +743,7 @@
       </div>
       <div class="nav-tabs">
         <button class="tab-btn active" onclick="switchTab('discover')" id="tab-discover">Discover</button>
+        <button class="tab-btn" onclick="switchTab('find')" id="tab-find">Find</button>
         <button class="tab-btn" onclick="switchTab('watchlist')" id="tab-watchlist">
           Watchlist <span class="badge-count" id="watchlistCount">0</span>
         </button>
@@ -771,6 +823,39 @@
       <div id="resultsContainer"></div>
     </div>
 
+    <!-- FIND VIEW -->
+    <div id="view-find" class="view-section">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">Find a Movie or Series</h2>
+            <div class="card-subtitle">Looks up exact matches first, or close matches included with your active base subscriptions</div>
+          </div>
+        </div>
+
+        <div class="find-config-bar" id="findConfigSummary"></div>
+
+        <label class="field-label" for="findQueryInput">Title Search</label>
+        <div class="find-search-row">
+          <input type="text" id="findQueryInput" class="text-input" placeholder="Enter a movie or TV series name (e.g., Slow Horses, Love Actually)..." onkeydown="if(event.key==='Enter') runTitleFind()">
+          <button class="btn-clear-search" type="button" title="Clear Search" onclick="clearFindSearch()">✕</button>
+        </div>
+
+        <button class="btn-primary" id="findBtn" onclick="runTitleFind()">
+          <span>🔍 Find Title</span>
+        </button>
+      </div>
+
+      <div id="findLoader" class="loader-box">
+        <div class="spinner"></div>
+        <div id="findLoaderText" style="color: var(--accent-light); font-weight: 700;">Searching streaming catalogs...</div>
+        <div id="findLoaderMeta" class="loader-meta">Elapsed: 0.0s</div>
+        <button class="btn-cancel" type="button" onclick="cancelActiveFind()">Cancel</button>
+      </div>
+
+      <div id="findResultsContainer"></div>
+    </div>
+
     <!-- WATCHLIST VIEW -->
     <div id="view-watchlist" class="view-section">
       <div class="card">
@@ -805,7 +890,7 @@
   </div>
 
   <script>
-    // Fix 1: Exact display priority hierarchy when a title is on multiple enabled services
+    // Exact display priority hierarchy when a title is on multiple enabled services
     const SERVICE_PRIORITY = [
       'Hulu',
       'Netflix',
@@ -851,9 +936,10 @@
     const WATCHMODE_REQUEST_TIMEOUT_MS = 4500;
     const WATCHMODE_TOTAL_BUDGET_MS = 12000;
     const WATCHMODE_BATCH_SIZE = 4;
-    const WATCHMODE_CACHE_KEY = 'streamMatchWatchmodeCacheV2';
+    // Bumped to V3 to cache rich title metadata (synopsis, genres, ratings) shared by Discover & Find
+    const WATCHMODE_CACHE_KEY = 'streamMatchWatchmodeCacheV3';
     const WATCHMODE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
-    const WATCHMODE_CACHE_MAX_ENTRIES = 120;
+    const WATCHMODE_CACHE_MAX_ENTRIES = 160;
     const MAX_PROMPT_EXCLUSIONS = 60;
     const MAX_STORED_HISTORY = 300;
 
@@ -882,6 +968,8 @@
     const modelCooldownUntil = {};
     let activeSearchController = null;
     let activeSearchRunId = 0;
+    let activeFindController = null;
+    let activeFindRunId = 0;
 
     let state = {
       services: ['Hulu', 'Netflix', 'Disney+', 'Prime Video', 'Peacock'],
@@ -918,6 +1006,55 @@
         .replace(/'/g, '&#39;');
     }
 
+    function normalizeTitleForMatch(str) {
+      return String(str || '')
+        .toLowerCase()
+        .replace(/&/g, ' and ')
+        .replace(/['’]/g, '')
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    }
+
+    function truncateText(text, maxLen = 260) {
+      const cleaned = String(text || '').trim();
+      if (cleaned.length <= maxLen) return cleaned;
+      return cleaned.slice(0, maxLen - 1).replace(/\s+\S*$/, '') + '…';
+    }
+
+    function formatWatchmodeType(rawType) {
+      const t = String(rawType || '').toLowerCase();
+      if (t === 'movie') return 'Movie';
+      if (t === 'tv_series') return 'TV Series';
+      if (t === 'tv_miniseries') return 'TV Mini-Series';
+      if (t === 'tv_movie') return 'TV Movie';
+      if (t === 'tv_special') return 'TV Special';
+      if (t === 'short_film') return 'Short Film';
+      return rawType ? String(rawType) : 'Title';
+    }
+
+    function matchesFormatPreference(rawType, mediaType) {
+      if (!mediaType || mediaType === 'Both') return true;
+      const t = String(rawType || '').toLowerCase();
+      if (!t) return true;
+      const isSeries = /tv_series|tv_miniseries|tv_special|series|show|mini-series/.test(t);
+      const isMovie = /movie|film/.test(t) && !isSeries;
+      if (mediaType === 'Movies Only') return isMovie;
+      if (mediaType === 'TV Series Only') return isSeries;
+      return true;
+    }
+
+    function formatWatchmodeRating(details) {
+      if (!details) return '';
+      if (details.critic_score !== null && details.critic_score !== undefined && Number(details.critic_score) > 0) {
+        return `${Math.round(Number(details.critic_score))}%`;
+      }
+      if (details.user_rating !== null && details.user_rating !== undefined && Number(details.user_rating) > 0) {
+        return `${Number(details.user_rating).toFixed(1)}/10`;
+      }
+      return '';
+    }
+
     function getServicePriorityIndex(serviceName) {
       const idx = SERVICE_PRIORITY.indexOf(serviceName);
       return idx === -1 ? 999 : idx;
@@ -952,7 +1089,7 @@
       return null;
     }
 
-    // Fix 2: Strict subscription-only check for Watchmode sources (blocks rent, buy, addon, priced, non-US, channels)
+    // Strict subscription-only check for Watchmode sources (blocks rent, buy, addon, priced, non-US, channels)
     function isStrictWatchmodeSubSource(src) {
       if (!src || typeof src !== 'object') return false;
       const srcType = String(src.type || '').trim().toLowerCase();
@@ -971,7 +1108,7 @@
       return true;
     }
 
-    // Fix 1 + 2 + 3: Picks the highest-priority enabled base subscription across all Watchmode sources
+    // Picks the highest-priority enabled base subscription across all Watchmode sources
     function selectBestActiveWatchmodeSource(sources, activeServices) {
       if (!Array.isArray(sources) || sources.length === 0) return null;
       const activeSet = new Set(activeServices);
@@ -996,7 +1133,7 @@
       return best;
     }
 
-    // Fix 1 + 2 + 3: Resolves an AI service string strictly against active subscriptions in priority order
+    // Resolves an AI service string strictly against active subscriptions in priority order
     function resolveAllowedAiService(rawService, activeServices) {
       if (typeof rawService !== 'string') return null;
       const trimmed = rawService.trim();
@@ -1035,11 +1172,16 @@
     }
 
     function switchTab(tabName) {
-      ['discover', 'watchlist', 'settings'].forEach(t => {
+      ['discover', 'find', 'watchlist', 'settings'].forEach(t => {
         document.getElementById(`view-${t}`).classList.toggle('active', t === tabName);
         document.getElementById(`tab-${t}`).classList.toggle('active', t === tabName);
       });
       if (tabName === 'watchlist') renderWatchlist();
+      if (tabName === 'find') {
+        renderFindConfigSummary();
+        const input = document.getElementById('findQueryInput');
+        if (input) input.focus();
+      }
     }
 
     function loadState() {
@@ -1083,6 +1225,7 @@
       safeStorageSet('streamMatchStateV2', JSON.stringify(state));
       updateWatchlistBadge();
       updateHistoryStatus();
+      renderFindConfigSummary();
     }
 
     function saveApiKeys() {
@@ -1104,6 +1247,7 @@
           </div>
         `;
       }).join('');
+      renderFindConfigSummary();
     }
 
     function toggleService(srv) {
@@ -1127,6 +1271,36 @@
       buttons.forEach(btn => {
         btn.classList.toggle('selected', btn.innerText === state.mediaType || (state.mediaType === 'Both' && btn.innerText === 'Movies & Series'));
       });
+      renderFindConfigSummary();
+    }
+
+    function renderFindConfigSummary() {
+      const el = document.getElementById('findConfigSummary');
+      if (!el) return;
+      const activeServices = getPrioritizedActiveServices();
+      const formatLabel = state.mediaType === 'Both' ? 'Movies & Series' : state.mediaType;
+      const servicesText = activeServices.length
+        ? activeServices.join(' › ')
+        : 'None selected';
+
+      el.innerHTML = `
+        <div>
+          <strong>Priority:</strong> ${escapeHtml(servicesText)}
+          &nbsp;•&nbsp;
+          <strong>Format:</strong> ${escapeHtml(formatLabel)}
+        </div>
+        <button class="link-btn" type="button" onclick="switchTab('discover')">Edit Filters</button>
+      `;
+    }
+
+    function clearFindSearch() {
+      const input = document.getElementById('findQueryInput');
+      if (input) {
+        input.value = '';
+        input.focus();
+      }
+      const results = document.getElementById('findResultsContainer');
+      if (results) results.innerHTML = '';
     }
 
     function renderVibes() {
@@ -1276,12 +1450,15 @@
       }
     }
 
-    function buildCardHtml(rec, cardId, isWatchlistView = false) {
+    function buildCardHtml(rec, cardId, hideDismiss = false) {
       window.cardRegistry[cardId] = rec;
 
       const inWatchlist = state.watchlist.some(item => item.title.toLowerCase() === rec.title.toLowerCase());
       const tagsHtml = (rec.tags || []).map(t => `<span class="meta-tag">${escapeHtml(t)}</span>`).join('');
       const typeLabel = rec.type || 'Title';
+      const rawMatchScore = String(rec.match_score || '95%').trim();
+      const matchBadgeText = /\bmatch$/i.test(rawMatchScore) ? rawMatchScore : `${rawMatchScore} Match`;
+      const reasonLabel = rec.reason_label || 'Why it matches:';
       const safePosterUrl = typeof rec.posterUrl === 'string' && /^https?:\/\//i.test(rec.posterUrl) ? rec.posterUrl : null;
       const posterHtml = safePosterUrl
         ? `<img src="${escapeHtml(safePosterUrl)}" class="rec-poster" alt="${escapeHtml(rec.title)} Poster" loading="lazy" onerror="handlePosterError(this, '${escapeHtml(typeLabel)}')">`
@@ -1296,13 +1473,13 @@
                 <span class="service-tag">${escapeHtml(rec.service)}</span>
                 ${rec.verified ? `<span class="verified-tag">✓ Verified Included</span>` : ''}
               </div>
-              <span class="match-pill">${escapeHtml(rec.match_score || '95%')} Match</span>
+              <span class="match-pill">${escapeHtml(matchBadgeText)}</span>
             </div>
 
             <h3 class="rec-title">${escapeHtml(rec.title)}</h3>
             <div class="rec-meta">${escapeHtml(rec.year || '')} ${rec.type ? '• ' + escapeHtml(rec.type) : ''} ${rec.audience_score ? '• 👍 ' + escapeHtml(rec.audience_score) + ' Audience' : ''}</div>
             <p class="rec-synopsis">${escapeHtml(rec.synopsis || '')}</p>
-            <div class="rec-reason-box"><strong>Why it matches:</strong> ${escapeHtml(rec.reason || '')}</div>
+            ${rec.reason ? `<div class="rec-reason-box"><strong>${escapeHtml(reasonLabel)}</strong> ${escapeHtml(rec.reason)}</div>` : ''}
             <div class="rec-tags">${tagsHtml}</div>
 
             <div class="rec-actions">
@@ -1310,7 +1487,7 @@
               <button class="btn-action btn-watchlist ${inWatchlist ? 'saved' : ''}" onclick="toggleWatchlistById('${cardId}')">
                 ${inWatchlist ? '✓ In Watchlist' : '＋ Watchlist'}
               </button>
-              ${!isWatchlistView ? `<button class="btn-action btn-dismiss" title="Hide & Never Recommend Again" onclick="dismissRecommendation('${cardId}')">✕</button>` : ''}
+              ${!hideDismiss ? `<button class="btn-action btn-dismiss" title="Hide & Never Recommend Again" onclick="dismissRecommendation('${cardId}')">✕</button>` : ''}
             </div>
           </div>
         </div>
@@ -1320,6 +1497,12 @@
     function cancelActiveSearch() {
       if (activeSearchController) {
         activeSearchController.abort('user_cancelled');
+      }
+    }
+
+    function cancelActiveFind() {
+      if (activeFindController) {
+        activeFindController.abort('user_cancelled');
       }
     }
 
@@ -1724,6 +1907,54 @@
       safeStorageSet(WATCHMODE_CACHE_KEY, JSON.stringify(cacheObj));
     }
 
+    function extractWatchmodeDetailsData(json) {
+      return {
+        id: json.id || null,
+        title: json.title || '',
+        type: json.type || '',
+        poster: json.poster || null,
+        year: json.year ? String(json.year) : null,
+        plot_overview: json.plot_overview || '',
+        genre_names: Array.isArray(json.genre_names) ? json.genre_names.slice(0, 4).map(g => String(g).trim()).filter(Boolean) : [],
+        user_rating: json.user_rating ?? null,
+        critic_score: json.critic_score ?? null,
+        sources: Array.isArray(json.sources)
+          ? json.sources
+              .filter(isStrictWatchmodeSubSource)
+              .map(src => ({
+                name: src.name || '',
+                type: src.type || '',
+                price: src.price ?? null,
+                region: src.region || '',
+                web_url: src.web_url || ''
+              }))
+          : []
+      };
+    }
+
+    async function fetchWatchmodeDetailsById(titleId, watchmodeKey, budgetSignal, cache) {
+      const idCacheKey = `id:${titleId}`;
+      if (cache[idCacheKey] !== undefined) {
+        return cache[idCacheKey].data;
+      }
+
+      const detailsUrl = `https://api.watchmode.com/v1/title/${encodeURIComponent(titleId)}/details/?apiKey=${encodeURIComponent(watchmodeKey)}&append_to_response=sources`;
+      const dRes = await fetchJsonWithTimeout(detailsUrl, {}, WATCHMODE_REQUEST_TIMEOUT_MS, budgetSignal);
+
+      if (dRes.status === 401 || dRes.status === 402 || dRes.status === 403 || dRes.status === 429) {
+        const err = new Error(dRes.status === 429 ? 'Watchmode rate limit reached.' : 'Watchmode API key invalid or quota reached.');
+        err.watchmodeFatal = true;
+        throw err;
+      }
+      if (!dRes.ok || !dRes.json) {
+        throw new Error(`Watchmode details failed (HTTP ${dRes.status})`);
+      }
+
+      const detailsData = extractWatchmodeDetailsData(dRes.json);
+      cache[idCacheKey] = { ts: Date.now(), data: detailsData };
+      return detailsData;
+    }
+
     function pickBestWatchmodeTitleResult(results, rec) {
       if (!Array.isArray(results) || results.length === 0) return null;
       const wantSeries = /series|tv|show/i.test(rec.type || '');
@@ -1779,33 +2010,7 @@
           return { status: 'unknown', title: rec.title };
         }
 
-        const detailsUrl = `https://api.watchmode.com/v1/title/${encodeURIComponent(bestMatch.id)}/details/?apiKey=${encodeURIComponent(watchmodeKey)}&append_to_response=sources`;
-        const dRes = await fetchJsonWithTimeout(detailsUrl, {}, WATCHMODE_REQUEST_TIMEOUT_MS, budgetSignal);
-
-        if (dRes.status === 401 || dRes.status === 402 || dRes.status === 403 || dRes.status === 429) {
-          const err = new Error(dRes.status === 429 ? 'Watchmode rate limit reached.' : 'Watchmode API quota reached.');
-          err.watchmodeFatal = true;
-          throw err;
-        }
-        if (!dRes.ok || !dRes.json) {
-          throw new Error(`Watchmode details failed (HTTP ${dRes.status})`);
-        }
-
-        detailsData = {
-          poster: dRes.json.poster || null,
-          year: dRes.json.year ? String(dRes.json.year) : null,
-          sources: Array.isArray(dRes.json.sources)
-            ? dRes.json.sources
-                .filter(isStrictWatchmodeSubSource)
-                .map(src => ({
-                  name: src.name || '',
-                  type: src.type || '',
-                  price: src.price ?? null,
-                  region: src.region || '',
-                  web_url: src.web_url || ''
-                }))
-            : []
-        };
+        detailsData = await fetchWatchmodeDetailsById(bestMatch.id, watchmodeKey, budgetSignal, cache);
         cache[cacheKey] = { ts: Date.now(), data: detailsData };
       }
 
@@ -1824,6 +2029,9 @@
             watchUrl: bestSource.web_url || rec.watchUrl || null,
             posterUrl: detailsData.poster || null,
             year: detailsData.year || rec.year,
+            synopsis: rec.synopsis || truncateText(detailsData.plot_overview),
+            tags: (rec.tags && rec.tags.length > 0) ? rec.tags : (detailsData.genre_names || []),
+            audience_score: rec.audience_score || formatWatchmodeRating(detailsData),
             verified: true
           }
         };
@@ -1833,7 +2041,7 @@
       return { status: 'rejected', title: rec.title };
     }
 
-    async function verifyWithWatchmode(candidates, activeServices, watchmodeKey, parentSignal, onStatus) {
+    async function verifyWithWatchmode(candidates, activeServices, watchmodeKey, parentSignal, onStatus, maxPicks = 4) {
       const budget = createLinkedAbortController(parentSignal, WATCHMODE_TOTAL_BUDGET_MS);
       const cache = loadWatchmodeCache();
       let cacheModified = false;
@@ -1842,7 +2050,7 @@
       let notice = null;
 
       try {
-        for (let offset = 0; offset < candidates.length && verifiedPicks.length < 4; offset += WATCHMODE_BATCH_SIZE) {
+        for (let offset = 0; offset < candidates.length && verifiedPicks.length < maxPicks; offset += WATCHMODE_BATCH_SIZE) {
           if (budget.signal.aborted) {
             if (budget.didTimeout()) {
               notice = 'Watchmode verification timed out — showing available active-subscription matches.';
@@ -1880,7 +2088,7 @@
             if (outcome.status === 'fulfilled' && outcome.value) {
               const res = outcome.value;
               if (res.status === 'verified' && res.pick) {
-                if (verifiedPicks.length < 4) {
+                if (verifiedPicks.length < maxPicks) {
                   verifiedPicks.push(res.pick);
                 }
               } else if (res.status === 'rejected' && res.title) {
@@ -1917,8 +2125,8 @@
         if (cacheModified) saveWatchmodeCache(cache);
       }
 
-      if (verifiedPicks.length >= 4) {
-        return { picks: verifiedPicks.slice(0, 4), notice };
+      if (verifiedPicks.length >= maxPicks) {
+        return { picks: verifiedPicks.slice(0, maxPicks), notice, rejectedTitleSet };
       }
 
       // Only fall back to candidates not rejected by Watchmode AND strictly matching active subscriptions
@@ -1929,15 +2137,479 @@
         return isCandidateAllowed(c, activeServices);
       });
 
-      const picks = [...verifiedPicks, ...unverifiedFill].slice(0, 4);
+      const picks = [...verifiedPicks, ...unverifiedFill].slice(0, maxPicks);
 
       if (!notice && verifiedPicks.length === 0 && picks.length > 0) {
         notice = 'Watchmode could not confirm exact catalog matches right now — showing active-subscription AI picks.';
-      } else if (!notice && rejectedTitleSet.size > 0 && picks.length < 4) {
+      } else if (!notice && rejectedTitleSet.size > 0 && picks.length < maxPicks) {
         notice = 'Filtered out titles only available via rentals, paid add-ons, or unchecked subscriptions.';
       }
 
-      return { picks, notice };
+      return { picks, notice, rejectedTitleSet };
+    }
+
+    // ---- FIND TAB: Direct Watchmode Search + Gemini Close-Match Fallback ----
+
+    function scoreWatchmodeFindCandidate(item, normQuery) {
+      const normName = normalizeTitleForMatch(item.name || item.title || '');
+      if (!normName) return 0;
+
+      let score = 0;
+      if (normName === normQuery) {
+        score += 120;
+      } else if (normName.startsWith(normQuery + ' ') || normName.startsWith(normQuery + ':')) {
+        score += 75;
+      } else if (normName.startsWith(normQuery)) {
+        score += 60;
+      } else if (normName.includes(normQuery)) {
+        score += 40;
+      } else {
+        // Token overlap for partial/fuzzy close matches
+        const queryTokens = normQuery.split(' ').filter(t => t.length > 1);
+        const nameTokens = new Set(normName.split(' '));
+        let hits = 0;
+        for (const qt of queryTokens) {
+          if (nameTokens.has(qt)) hits++;
+        }
+        if (queryTokens.length > 0 && hits > 0) {
+          score += Math.round((hits / queryTokens.length) * 35);
+        }
+      }
+
+      const rawType = String(item.type || '').toLowerCase();
+      if (rawType === 'movie' || rawType === 'tv_series' || rawType === 'tv_miniseries') {
+        score += 8;
+      }
+      if (item.year && Number(item.year) >= 1970) {
+        score += 2;
+      }
+      return score;
+    }
+
+    async function searchWatchmodeByQuery(query, watchmodeKey, budgetSignal) {
+      const searchUrl = `https://api.watchmode.com/v1/search/?apiKey=${encodeURIComponent(watchmodeKey)}&search_field=name&search_value=${encodeURIComponent(query)}`;
+      const sRes = await fetchJsonWithTimeout(searchUrl, {}, WATCHMODE_REQUEST_TIMEOUT_MS, budgetSignal);
+
+      if (sRes.status === 401 || sRes.status === 402 || sRes.status === 403 || sRes.status === 429) {
+        const err = new Error(sRes.status === 429 ? 'Watchmode rate limit reached.' : 'Watchmode API key invalid or quota exceeded.');
+        err.watchmodeFatal = true;
+        throw err;
+      }
+      if (!sRes.ok || !sRes.json) {
+        throw new Error(`Watchmode search failed (HTTP ${sRes.status})`);
+      }
+
+      let rawResults = Array.isArray(sRes.json.title_results) ? sRes.json.title_results : [];
+
+      // If /search returned no hits (e.g. partial title), try Watchmode /autocomplete-search (search_type=2 = titles)
+      if (rawResults.length === 0) {
+        const acUrl = `https://api.watchmode.com/v1/autocomplete-search/?apiKey=${encodeURIComponent(watchmodeKey)}&search_value=${encodeURIComponent(query)}&search_type=2`;
+        const acRes = await fetchJsonWithTimeout(acUrl, {}, WATCHMODE_REQUEST_TIMEOUT_MS, budgetSignal);
+        if (acRes.ok && acRes.json && Array.isArray(acRes.json.results)) {
+          rawResults = acRes.json.results.map(r => ({
+            id: r.id,
+            name: r.name,
+            type: r.type,
+            year: r.year
+          }));
+        }
+      }
+
+      return rawResults;
+    }
+
+    async function findViaWatchmode(query, activeServices, watchmodeKey, parentSignal, onStatus) {
+      const budget = createLinkedAbortController(parentSignal, WATCHMODE_TOTAL_BUDGET_MS);
+      const cache = loadWatchmodeCache();
+      let cacheModified = false;
+
+      const normQuery = normalizeTitleForMatch(query);
+      const verifiedExact = [];
+      const verifiedClose = [];
+      const unavailableExact = [];
+      const formatExcludedExact = [];
+      let notice = null;
+
+      try {
+        onStatus(`Searching Watchmode catalog for "${query}"...`);
+        const rawResults = await searchWatchmodeByQuery(query, watchmodeKey, budget.signal);
+
+        if (rawResults.length === 0) {
+          return {
+            exactPicks: [],
+            closePicks: [],
+            unavailableExact: [],
+            formatExcludedExact: [],
+            hadCatalogHits: false,
+            notice: null
+          };
+        }
+
+        // Deduplicate by Watchmode ID and inspect format alignment
+        const seenIds = new Set();
+        const eligible = [];
+        for (const r of rawResults) {
+          if (!r || !r.id || seenIds.has(r.id)) continue;
+          seenIds.add(r.id);
+
+          const isExactName = normalizeTitleForMatch(r.name) === normQuery;
+          if (!matchesFormatPreference(r.type, state.mediaType)) {
+            if (isExactName) formatExcludedExact.push(r);
+            continue;
+          }
+          eligible.push({
+            ...r,
+            isExactName,
+            rankScore: scoreWatchmodeFindCandidate(r, normQuery)
+          });
+        }
+
+        eligible.sort((a, b) => b.rankScore - a.rankScore || (Number(b.year || 0) - Number(a.year || 0)));
+        const topCandidates = eligible.slice(0, 8);
+
+        for (let offset = 0; offset < topCandidates.length; offset += WATCHMODE_BATCH_SIZE) {
+          if (budget.signal.aborted) {
+            if (budget.didTimeout()) {
+              notice = 'Watchmode lookup timed out — showing results checked so far.';
+            }
+            break;
+          }
+
+          // If we already verified exact match(es) in the first batch and no more exact matches remain, stop early
+          if (verifiedExact.length > 0 && !topCandidates.slice(offset).some(c => c.isExactName)) {
+            break;
+          }
+
+          const batch = topCandidates.slice(offset, offset + WATCHMODE_BATCH_SIZE);
+          onStatus(`Checking streaming availability across your active subscriptions (${offset + 1}–${offset + batch.length})...`);
+
+          const outcomes = await Promise.allSettled(
+            batch.map(async (item) => {
+              const beforeKeys = Object.keys(cache).length;
+              const details = await fetchWatchmodeDetailsById(item.id, watchmodeKey, budget.signal, cache);
+              if (Object.keys(cache).length !== beforeKeys) cacheModified = true;
+              return { item, details };
+            })
+          );
+
+          if (parentSignal && parentSignal.aborted) {
+            const abortErr = new Error('Search cancelled.');
+            abortErr.isUserAbort = parentSignal.reason === 'user_cancelled';
+            throw abortErr;
+          }
+
+          let fatalErr = null;
+          for (const outcome of outcomes) {
+            if (outcome.status === 'fulfilled' && outcome.value && outcome.value.details) {
+              const { item, details } = outcome.value;
+              const bestSource = selectBestActiveWatchmodeSource(details.sources, activeServices);
+
+              if (bestSource) {
+                const titleName = details.title || item.name || query;
+                const isExact = item.isExactName || normalizeTitleForMatch(titleName) === normQuery;
+                const cardObj = {
+                  title: titleName,
+                  year: details.year || (item.year ? String(item.year) : ''),
+                  type: formatWatchmodeType(details.type || item.type),
+                  service: bestSource.service,
+                  watchUrl: bestSource.web_url || null,
+                  posterUrl: details.poster || null,
+                  match_score: isExact ? 'Exact' : 'Close',
+                  audience_score: formatWatchmodeRating(details),
+                  synopsis: truncateText(details.plot_overview || 'No synopsis available.'),
+                  tags: Array.isArray(details.genre_names) ? details.genre_names.slice(0, 4) : [],
+                  reason_label: 'Match details:',
+                  reason: isExact
+                    ? `Exact title match — verified included with your ${bestSource.service} base subscription.`
+                    : `Close match for "${query}" — verified included with your ${bestSource.service} base subscription.`,
+                  verified: true
+                };
+
+                if (isExact) {
+                  verifiedExact.push(cardObj);
+                } else {
+                  verifiedClose.push(cardObj);
+                }
+              } else if (item.isExactName) {
+                unavailableExact.push({
+                  title: details.title || item.name,
+                  year: details.year || (item.year ? String(item.year) : '')
+                });
+              }
+            } else if (outcome.status === 'rejected') {
+              const err = outcome.reason;
+              if (err?.watchmodeFatal) fatalErr = err;
+            }
+          }
+
+          if (fatalErr) throw fatalErr;
+        }
+
+        return {
+          exactPicks: verifiedExact,
+          closePicks: verifiedClose.slice(0, 6),
+          unavailableExact,
+          formatExcludedExact,
+          hadCatalogHits: topCandidates.length > 0 || formatExcludedExact.length > 0,
+          notice
+        };
+      } finally {
+        budget.cleanup();
+        if (cacheModified) saveWatchmodeCache(cache);
+      }
+    }
+
+    async function runTitleFind() {
+      const inputEl = document.getElementById('findQueryInput');
+      const query = (inputEl ? inputEl.value : '').trim();
+      if (!query) {
+        alert('Please enter the name of a movie or series to look up.');
+        if (inputEl) inputEl.focus();
+        return;
+      }
+
+      const geminiKey = document.getElementById('geminiKey').value.trim() || (safeStorageGet('geminiKey') || '').trim();
+      const watchmodeKey = document.getElementById('watchmodeKey').value.trim() || (safeStorageGet('watchmodeKey') || '').trim();
+
+      if (!watchmodeKey && !geminiKey) {
+        alert('Please add your Watchmode or Gemini API Key in the Settings tab first.');
+        switchTab('settings');
+        return;
+      }
+
+      const activeServices = getPrioritizedActiveServices();
+      if (activeServices.length === 0) {
+        alert('Please select at least one active streaming service in the Discover tab.');
+        switchTab('discover');
+        return;
+      }
+
+      const excludedServices = SERVICE_PRIORITY.filter(srv => !activeServices.includes(srv));
+
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        document.getElementById('findResultsContainer').innerHTML = `
+          <div class="card" style="border-left: 4px solid var(--danger);">
+            <h3 style="margin-top:0; color: var(--danger);">You Appear Offline</h3>
+            <p style="font-size: 0.9rem;">Please check your internet connection and try again.</p>
+            <button class="btn-retry" onclick="runTitleFind()">↻ Try Again</button>
+          </div>
+        `;
+        return;
+      }
+
+      if (activeFindController) {
+        activeFindController.abort('superseded');
+      }
+      const controller = new AbortController();
+      activeFindController = controller;
+      const runId = ++activeFindRunId;
+
+      const findBtn = document.getElementById('findBtn');
+      const loader = document.getElementById('findLoader');
+      const loaderText = document.getElementById('findLoaderText');
+      const loaderMeta = document.getElementById('findLoaderMeta');
+      const resultsContainer = document.getElementById('findResultsContainer');
+
+      const startedAt = performance.now();
+      let elapsedTimer = null;
+
+      const updateStatus = (text) => {
+        if (runId === activeFindRunId) {
+          loaderText.innerText = text;
+        }
+      };
+
+      findBtn.disabled = true;
+      loader.style.display = 'block';
+      loaderText.innerText = `Looking up "${query}"...`;
+      loaderMeta.innerText = 'Elapsed: 0.0s';
+      resultsContainer.innerHTML = '';
+
+      elapsedTimer = setInterval(() => {
+        if (runId === activeFindRunId) {
+          const secs = ((performance.now() - startedAt) / 1000).toFixed(1);
+          loaderMeta.innerText = `Elapsed: ${secs}s`;
+        }
+      }, 100);
+
+      try {
+        let finalPicks = [];
+        let statusNotice = null;
+        let engineLabel = '';
+        let matchHeaderTitle = '';
+        let unavailableExact = [];
+        let formatExcludedExact = [];
+        let needAiFallback = !watchmodeKey;
+
+        // Path 1: Direct Watchmode catalog lookup when Watchmode key is configured
+        if (watchmodeKey) {
+          try {
+            const wm = await findViaWatchmode(query, activeServices, watchmodeKey, controller.signal, updateStatus);
+            unavailableExact = wm.unavailableExact || [];
+            formatExcludedExact = wm.formatExcludedExact || [];
+            statusNotice = wm.notice;
+
+            if (wm.exactPicks.length > 0) {
+              finalPicks = wm.exactPicks;
+              engineLabel = 'Watchmode Live Catalog';
+              matchHeaderTitle = `Exact Match Found (${finalPicks.length})`;
+            } else if (wm.closePicks.length > 0) {
+              finalPicks = wm.closePicks;
+              engineLabel = 'Watchmode Live Catalog';
+              matchHeaderTitle = `Close Matches on Your Subscriptions (${finalPicks.length})`;
+              if (unavailableExact.length > 0) {
+                const label = unavailableExact.map(u => u.year ? `${u.title} (${u.year})` : u.title).join(', ');
+                statusNotice = `"${label}" is not currently included with your active base subscriptions (rentals, paid add-ons, and unchecked services are excluded). Showing available close matches instead.`;
+              } else if (formatExcludedExact.length > 0) {
+                statusNotice = `An exact match for "${query}" exists in another format, but your Format Preference is set to "${state.mediaType}". Showing matching titles instead.`;
+              } else {
+                statusNotice = `No exact match found for "${query}" on your active subscriptions — showing close matches.`;
+              }
+            } else if (!wm.hadCatalogHits && geminiKey) {
+              // Watchmode had zero hits (likely a typo or partial phrasing) — fall back to Gemini + Watchmode verification
+              needAiFallback = true;
+            } else {
+              engineLabel = 'Watchmode Live Catalog';
+            }
+          } catch (wmErr) {
+            if (wmErr?.isUserAbort || controller.signal.reason === 'user_cancelled') throw wmErr;
+            console.warn('Watchmode direct Find failed:', wmErr.message);
+            if (geminiKey) {
+              needAiFallback = true;
+              statusNotice = `${wmErr.message} Falling back to AI lookup.`;
+            } else {
+              throw wmErr;
+            }
+          }
+        }
+
+        // Path 2: Gemini lookup (when no Watchmode key, Watchmode failed, or Watchmode had 0 hits due to typo)
+        if (needAiFallback && geminiKey) {
+          const findPrompt = [
+            `The user is looking up a specific movie or TV series titled: "${query}".`,
+            'First check if there is an exact title match (fixing minor spelling typos if obvious).',
+            'If the exact title is strictly included via standard base subscription on one of the active subscriptions below, return it FIRST with match_score set to "Exact".',
+            'If there is NOT an exact match available via standard base subscription on the active services, return up to 5 closest title matches (same franchise, very similar title, or closely related matches) that ARE included via base subscription on the active services, with match_score set to "Close".',
+            `ACTIVE SUBSCRIPTIONS ONLY (exact priority order — if a title is on multiple enabled services, assign the FIRST matching service in this list): ${activeServices.join(' > ')}`,
+            `STRICTLY FORBIDDEN SERVICES (never return titles from these): ${excludedServices.length ? excludedServices.join(', ') : 'Any service not listed above'}`,
+            'BASE SUBSCRIPTION ONLY: Never return Prime Video rentals, purchases, Amazon Video storefront titles, or paid Prime Video add-on channels (such as Paramount+ Amazon Channel, MGM+, STARZ, etc.). Only assign "Prime Video" if strictly included with a standard Prime subscription.',
+            `FORMAT PREFERENCE: ${state.mediaType}`,
+            `Return a JSON array of up to 6 distinct results. Each "service" value must exactly match one of: ${activeServices.join(', ')}.`,
+            'Keep synopsis and reason concise (1 crisp sentence each) and tags to 3 short genre/tone words.'
+          ].join('\n');
+
+          const aiResult = await callGeminiWithResilience(findPrompt, activeServices, geminiKey, controller.signal, updateStatus);
+          let candidates = aiResult.candidates.filter(c =>
+            matchesFormatPreference(c.type, state.mediaType) &&
+            isCandidateAllowed(c, activeServices)
+          );
+
+          const normQuery = normalizeTitleForMatch(query);
+          candidates = candidates.map(c => {
+            const isExact = normalizeTitleForMatch(c.title) === normQuery || /^exact/i.test(c.match_score || '');
+            return {
+              ...c,
+              match_score: isExact ? 'Exact' : 'Close',
+              reason_label: 'Match details:'
+            };
+          });
+
+          if (watchmodeKey && candidates.length > 0) {
+            const verified = await verifyWithWatchmode(candidates, activeServices, watchmodeKey, controller.signal, updateStatus, 6);
+            finalPicks = verified.picks;
+            statusNotice = verified.notice || statusNotice;
+            engineLabel = `${aiResult.modelId} + Watchmode`;
+          } else {
+            finalPicks = candidates.slice(0, 6);
+            engineLabel = aiResult.modelId;
+          }
+
+          // If any verified exact match exists, prioritize showing exact match(es); otherwise show close matches
+          const exactOnly = finalPicks.filter(p => /^exact/i.test(p.match_score || '') || normalizeTitleForMatch(p.title) === normQuery);
+          if (exactOnly.length > 0) {
+            finalPicks = exactOnly;
+            matchHeaderTitle = `Exact Match Found (${finalPicks.length})`;
+          } else if (finalPicks.length > 0) {
+            matchHeaderTitle = `Close Matches on Your Subscriptions (${finalPicks.length})`;
+            if (!statusNotice) {
+              statusNotice = `No exact match found for "${query}" on your active base subscriptions — showing close matches.`;
+            }
+          }
+        }
+
+        // Final defensive guard: enforce active subscriptions & block Prime rentals/add-ons
+        const activeSet = new Set(activeServices);
+        finalPicks = finalPicks.filter(pick =>
+          pick &&
+          activeSet.has(pick.service) &&
+          matchesFormatPreference(pick.type, state.mediaType) &&
+          isCandidateAllowed(pick, activeServices)
+        );
+
+        if (runId !== activeFindRunId) return;
+
+        if (finalPicks.length === 0) {
+          let emptyHeading = `No Active-Subscription Matches Found for "${query}"`;
+          let emptyBody = 'No exact or close matches were found that are currently included via standard base subscription on your enabled services (rentals, paid add-ons, and unchecked platforms are strictly excluded).';
+
+          if (unavailableExact.length > 0) {
+            const label = unavailableExact.map(u => u.year ? `${u.title} (${u.year})` : u.title).join(', ');
+            emptyHeading = `"${label}" Is Not Included on Your Active Subscriptions`;
+            emptyBody = 'This title was found in the catalog, but it is not currently included with a standard base subscription on any of your enabled services (Prime Video rentals/purchases, paid add-on channels, and unchecked subscriptions are excluded).';
+          } else if (formatExcludedExact.length > 0) {
+            emptyHeading = `Format Filter Excluded "${query}"`;
+            emptyBody = `An exact match was found, but your Format Preference is currently set to "${state.mediaType}". Switch to "Movies & Series" in the Discover tab to view it.`;
+          }
+
+          resultsContainer.innerHTML = `
+            <div class="card" style="border-left: 4px solid var(--accent-light);">
+              <h3 style="margin-top:0; color: var(--accent-light);">${escapeHtml(emptyHeading)}</h3>
+              <p style="font-size: 0.9rem; color: var(--text-muted);">${escapeHtml(emptyBody)}</p>
+              <button class="btn-retry" onclick="switchTab('discover')">Adjust Subscriptions / Format</button>
+            </div>
+          `;
+          return;
+        }
+
+        const elapsedSecs = ((performance.now() - startedAt) / 1000).toFixed(1);
+        let html = `
+          <div class="results-header">
+            <div>
+              <h2 class="card-title">${escapeHtml(matchHeaderTitle || `Matches (${finalPicks.length})`)}</h2>
+              <div class="results-meta">Loaded in ${elapsedSecs}s via ${escapeHtml(engineLabel)}</div>
+            </div>
+          </div>
+        `;
+        if (statusNotice) {
+          html += `<div class="status-banner">${escapeHtml(statusNotice)}</div>`;
+        }
+        html += finalPicks.map((rec, idx) => buildCardHtml(rec, `find-card-${idx}`, true)).join('');
+        resultsContainer.innerHTML = html;
+
+      } catch (err) {
+        if (runId !== activeFindRunId) return;
+        if (err?.isUserAbort || controller.signal.reason === 'user_cancelled') {
+          resultsContainer.innerHTML = `
+            <div class="status-banner">Lookup cancelled. Enter a title and tap <strong>Find Title</strong> whenever you're ready.</div>
+          `;
+          return;
+        }
+        console.error(err);
+        resultsContainer.innerHTML = `
+          <div class="card" style="border-left: 4px solid var(--danger);">
+            <h3 style="margin-top:0; color: var(--danger);">Lookup Error</h3>
+            <p style="font-size: 0.9rem;">${escapeHtml(err.message || 'Unable to look up that title right now.')}</p>
+            <button class="btn-retry" onclick="runTitleFind()">↻ Try Again</button>
+          </div>
+        `;
+      } finally {
+        if (elapsedTimer) clearInterval(elapsedTimer);
+        if (runId === activeFindRunId) {
+          activeFindController = null;
+          findBtn.disabled = false;
+          loader.style.display = 'none';
+        }
+      }
     }
 
     async function getRecommendations() {
@@ -2049,7 +2721,7 @@
         let statusNotice = null;
 
         if (watchmodeKey) {
-          const verified = await verifyWithWatchmode(candidates, activeServices, watchmodeKey, controller.signal, updateStatus);
+          const verified = await verifyWithWatchmode(candidates, activeServices, watchmodeKey, controller.signal, updateStatus, 4);
           finalPicks = verified.picks;
           statusNotice = verified.notice;
         } else {
@@ -2134,6 +2806,7 @@
         renderVibes();
         renderTags();
         renderMediaType();
+        renderFindConfigSummary();
         renderWatchlist();
         updateHistoryStatus();
       } catch (err) {
