@@ -704,12 +704,12 @@
 
     <!-- DISCOVER VIEW -->
     <div id="view-discover" class="view-section active">
-      
+
       <div class="card">
         <div class="card-header">
           <div>
             <h2 class="card-title">1. Active Subscriptions</h2>
-            <div class="card-subtitle">Tap to toggle your streaming platforms</div>
+            <div class="card-subtitle">Tap to toggle your streaming platforms (listed in priority order)</div>
           </div>
         </div>
         <div class="service-grid" id="servicesGrid"></div>
@@ -805,7 +805,19 @@
   </div>
 
   <script>
-    const ALL_SERVICES = ['Netflix', 'Prime Video', 'Hulu', 'Disney+', 'Peacock', 'Max', 'Apple TV+'];
+    // Fix 1: Exact display priority hierarchy when a title is on multiple enabled services
+    const SERVICE_PRIORITY = [
+      'Hulu',
+      'Netflix',
+      'Apple TV+',
+      'Disney+',
+      'Prime Video',
+      'Peacock',
+      'Max',
+      'Paramount+'
+    ];
+    const ALL_SERVICES = SERVICE_PRIORITY.slice();
+
     const ALL_VIBES = [
       'Traditional Hero Arcs',
       'Classic / Witty Humor',
@@ -817,9 +829,6 @@
     ];
 
     // Ordered fastest & highest-throughput first across 3 independent serving pools
-    // (Gemini 3 Flash/Flash-Lite, Gemini 4 Hydrogen, and Gemma 4 overflow).
-    // Note: gemini-4-hydrogen and gemini-3.8-flash require thinkingLevel >= 'LOW' ('MINIMAL' is unsupported)
-    // and share maxOutputTokens between thinking and final JSON output, so they use 8192.
     const GEMINI_MODELS = [
       { id: 'gemini-3.5-flash-lite', thinkingLevel: 'MINIMAL', maxOutputTokens: 4096, timeoutMs: 12000 },
       { id: 'gemini-4-hydrogen',     thinkingLevel: 'LOW',     maxOutputTokens: 8192, timeoutMs: 14000 },
@@ -833,13 +842,16 @@
     const MODEL_ERROR_COOLDOWN_MS = 90000;
     const MODEL_SLOW_COOLDOWN_MS = 30000;
     const WATCHMODE_REQUEST_TIMEOUT_MS = 4500;
-    const WATCHMODE_TOTAL_BUDGET_MS = 9000;
+    const WATCHMODE_TOTAL_BUDGET_MS = 12000;
     const WATCHMODE_BATCH_SIZE = 4;
-    const WATCHMODE_CACHE_KEY = 'streamMatchWatchmodeCacheV1';
+    const WATCHMODE_CACHE_KEY = 'streamMatchWatchmodeCacheV2';
     const WATCHMODE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
     const WATCHMODE_CACHE_MAX_ENTRIES = 120;
     const MAX_PROMPT_EXCLUSIONS = 60;
     const MAX_STORED_HISTORY = 300;
+
+    const BLOCKED_SOURCE_NAME_RE = /\b(rent|rental|buy|purchase|add[\s-]?on|channel|channels|store|vod|ppv|freevee|live\s+tv|via|through)\b|\bon\s+(amazon|prime|apple|hulu|roku|youtube)\b/i;
+    const PAID_PRIME_TEXT_RE = /\b(available\s+to\s+rent|for\s+rent|to\s+buy|for\s+purchase|rental\s+fee|paid\s+add[\s-]?on|add[\s-]?on\s+channel|prime\s+(video\s+)?channel|amazon\s+channel)\b/i;
 
     const RECOMMENDATION_RESPONSE_SCHEMA = {
       type: 'ARRAY',
@@ -865,7 +877,7 @@
     let activeSearchRunId = 0;
 
     let state = {
-      services: ['Netflix', 'Prime Video', 'Hulu', 'Disney+', 'Peacock'],
+      services: ['Hulu', 'Netflix', 'Disney+', 'Prime Video', 'Peacock'],
       vibes: ['Traditional Hero Arcs', 'Classic / Witty Humor', 'Grounded Action'],
       mediaType: 'Both',
       likedTitles: ['Top Gun: Maverick', 'Reacher', 'The Gentlemen'],
@@ -899,15 +911,121 @@
         .replace(/'/g, '&#39;');
     }
 
-    window.onload = function() {
-      loadState();
-      renderServices();
-      renderVibes();
-      renderTags();
-      renderMediaType();
-      renderWatchlist();
-      updateHistoryStatus();
-    };
+    function getServicePriorityIndex(serviceName) {
+      const idx = SERVICE_PRIORITY.indexOf(serviceName);
+      return idx === -1 ? 999 : idx;
+    }
+
+    function getPrioritizedActiveServices() {
+      const activeSet = new Set(Array.isArray(state.services) ? state.services : []);
+      return SERVICE_PRIORITY.filter(srv => activeSet.has(srv));
+    }
+
+    // Maps ONLY standard base subscription service names; rejects rentals, Amazon Video storefront, and add-on channels
+    function resolveCanonicalBaseService(rawName, verifiedSubType) {
+      if (typeof rawName !== 'string') return null;
+      const cleaned = rawName.trim().replace(/\s+/g, ' ');
+      if (!cleaned || BLOCKED_SOURCE_NAME_RE.test(cleaned)) return null;
+
+      const lower = cleaned.toLowerCase();
+
+      // Explicitly block standalone Amazon Video storefront (rent/buy)
+      if (/^amazon(\s+instant)?\s+video(\s*\(.*\))?$/.test(lower)) return null;
+
+      if (/^hulu(\s+with\s+ads|\s+no\s+ads|\s*\(.*\))?$/.test(lower)) return 'Hulu';
+      if (/^netflix(\s+(basic|standard)\s+with\s+ads|\s+with\s+ads|\s*\(.*\))?$/.test(lower)) return 'Netflix';
+      if (/^apple\s*tv(\+|\s+plus)(\s*\(.*\))?$/.test(lower)) return 'Apple TV+';
+      if (verifiedSubType && /^apple\s*tv(\s*\(.*\))?$/.test(lower)) return 'Apple TV+';
+      if (/^disney(\+|\s+plus)(\s+with\s+ads|\s*\(.*\))?$/.test(lower)) return 'Disney+';
+      if (/^(amazon\s+)?prime(\s+video)?(\s+with\s+ads|\s*\(.*\))?$/.test(lower)) return 'Prime Video';
+      if (/^peacock(\s+premium(\s+plus)?|\s+plus|\s*\(.*\))?$/.test(lower)) return 'Peacock';
+      if (/^(hbo\s+)?max(\s+with\s+ads|\s+ad-free|\s+ultimate|\s*\(.*\))?$/.test(lower)) return 'Max';
+      if (/^paramount(\+|\s+plus)(\s+essential|\s+with\s+showtime|\s*\(.*\))?$/.test(lower)) return 'Paramount+';
+
+      return null;
+    }
+
+    // Fix 2: Strict subscription-only check for Watchmode sources (blocks rent, buy, addon, priced, non-US, channels)
+    function isStrictWatchmodeSubSource(src) {
+      if (!src || typeof src !== 'object') return false;
+      const srcType = String(src.type || '').trim().toLowerCase();
+      if (srcType !== 'sub' && srcType !== 'subscription') return false;
+
+      if (src.price !== null && src.price !== undefined && src.price !== '') {
+        const numericPrice = Number(src.price);
+        if (Number.isFinite(numericPrice) && numericPrice > 0) return false;
+      }
+
+      if (src.region && String(src.region).trim().toUpperCase() !== 'US') return false;
+
+      const srcName = String(src.name || '').trim();
+      if (!srcName || BLOCKED_SOURCE_NAME_RE.test(srcName)) return false;
+
+      return true;
+    }
+
+    // Fix 1 + 2 + 3: Picks the highest-priority enabled base subscription across all Watchmode sources
+    function selectBestActiveWatchmodeSource(sources, activeServices) {
+      if (!Array.isArray(sources) || sources.length === 0) return null;
+      const activeSet = new Set(activeServices);
+      let best = null;
+      let bestPriority = 999;
+
+      for (const src of sources) {
+        if (!isStrictWatchmodeSubSource(src)) continue;
+        const canonical = resolveCanonicalBaseService(src.name, true);
+        if (!canonical || !activeSet.has(canonical)) continue;
+
+        const priority = getServicePriorityIndex(canonical);
+        const safeUrl = typeof src.web_url === 'string' && /^https?:\/\//i.test(src.web_url) ? src.web_url : null;
+        if (priority < bestPriority) {
+          bestPriority = priority;
+          best = { service: canonical, web_url: safeUrl };
+        } else if (priority === bestPriority && best && !best.web_url && safeUrl) {
+          best.web_url = safeUrl;
+        }
+      }
+
+      return best;
+    }
+
+    // Fix 1 + 2 + 3: Resolves an AI service string strictly against active subscriptions in priority order
+    function resolveAllowedAiService(rawService, activeServices) {
+      if (typeof rawService !== 'string') return null;
+      const trimmed = rawService.trim();
+      if (!trimmed || BLOCKED_SOURCE_NAME_RE.test(trimmed)) return null;
+
+      const activeSet = new Set(activeServices);
+      const segments = trimmed.split(/\s*(?:,|\/|\||&|\band\b|\bor\b)\s*/i).filter(Boolean);
+      let bestService = null;
+      let bestPriority = 999;
+
+      for (const seg of segments) {
+        const canonical = resolveCanonicalBaseService(seg, false);
+        if (!canonical || !activeSet.has(canonical)) continue;
+        const priority = getServicePriorityIndex(canonical);
+        if (priority < bestPriority) {
+          bestPriority = priority;
+          bestService = canonical;
+        }
+      }
+
+      return bestService;
+    }
+
+    function isCandidateAllowed(rec, activeServices) {
+      if (!rec || typeof rec !== 'object') return false;
+      const resolved = resolveAllowedAiService(rec.service, activeServices);
+      if (!resolved) return false;
+
+      if (resolved === 'Prime Video') {
+        const tagsText = Array.isArray(rec.tags) ? rec.tags.join(' ') : '';
+        if (BLOCKED_SOURCE_NAME_RE.test(tagsText)) return false;
+        if (PAID_PRIME_TEXT_RE.test(rec.reason || '')) return false;
+      }
+
+      return true;
+    }
 
     function switchTab(tabName) {
       ['discover', 'watchlist', 'settings'].forEach(t => {
@@ -920,16 +1038,34 @@
     function loadState() {
       const savedGemini = safeStorageGet('geminiKey');
       const savedWatchmode = safeStorageGet('watchmodeKey');
-      if (savedGemini) document.getElementById('geminiKey').value = savedGemini;
-      if (savedWatchmode) document.getElementById('watchmodeKey').value = savedWatchmode;
+      const geminiInput = document.getElementById('geminiKey');
+      const watchmodeInput = document.getElementById('watchmodeKey');
+      if (savedGemini && geminiInput) geminiInput.value = savedGemini;
+      if (savedWatchmode && watchmodeInput) watchmodeInput.value = savedWatchmode;
 
       const savedState = safeStorageGet('streamMatchStateV2');
       if (savedState) {
         try {
           const parsed = JSON.parse(savedState);
-          state = { ...state, ...parsed };
+          if (parsed && typeof parsed === 'object') {
+            state = { ...state, ...parsed };
+          }
         } catch (e) { console.error(e); }
       }
+
+      if (!Array.isArray(state.services)) state.services = ['Hulu', 'Netflix', 'Disney+', 'Prime Video', 'Peacock'];
+      if (!Array.isArray(state.vibes)) state.vibes = ['Traditional Hero Arcs', 'Classic / Witty Humor', 'Grounded Action'];
+      if (!Array.isArray(state.likedTitles)) state.likedTitles = ['Top Gun: Maverick', 'Reacher', 'The Gentlemen'];
+      if (!Array.isArray(state.dealbreakers)) state.dealbreakers = ['Bleak depressing drama', 'Preachy messaging', 'Extreme gore'];
+      if (!Array.isArray(state.watchlist)) state.watchlist = [];
+      if (!Array.isArray(state.seenHistory)) state.seenHistory = [];
+      if (typeof state.mediaType !== 'string' || !state.mediaType) state.mediaType = 'Both';
+
+      const validServices = new Set(
+        state.services.map(s => resolveCanonicalBaseService(String(s), false)).filter(Boolean)
+      );
+      state.services = SERVICE_PRIORITY.filter(srv => validServices.has(srv));
+
       updateWatchlistBadge();
     }
 
@@ -947,7 +1083,7 @@
       safeStorageSet('watchmodeKey', document.getElementById('watchmodeKey').value.trim());
       const msg = document.getElementById('saveMsg');
       msg.style.display = 'block';
-      setTimeout(() => msg.style.display = 'none', 3000);
+      setTimeout(() => { msg.style.display = 'none'; }, 3000);
     }
 
     function renderServices() {
@@ -967,7 +1103,7 @@
       if (state.services.includes(srv)) {
         state.services = state.services.filter(s => s !== srv);
       } else {
-        state.services.push(srv);
+        state.services = SERVICE_PRIORITY.filter(item => item === srv || state.services.includes(item));
       }
       saveState();
       renderServices();
@@ -1095,7 +1231,6 @@
       saveState();
       renderWatchlist();
 
-      // Update the button visual state immediately
       const cardEl = document.getElementById(cardId);
       if (cardEl) {
         const btn = cardEl.querySelector('.btn-watchlist');
@@ -1135,7 +1270,6 @@
     }
 
     function buildCardHtml(rec, cardId, isWatchlistView = false) {
-      // Store the object safely in memory by ID instead of inside HTML strings
       window.cardRegistry[cardId] = rec;
 
       const inWatchlist = state.watchlist.some(item => item.title.toLowerCase() === rec.title.toLowerCase());
@@ -1291,14 +1425,13 @@
       );
     }
 
-    function parseGeminiCandidates(data) {
+    function parseGeminiCandidates(data, activeServices) {
       if (data?.promptFeedback?.blockReason) {
         throw new Error(`Request blocked by safety filter (${data.promptFeedback.blockReason}).`);
       }
 
       const candidate = data?.candidates?.[0];
       const parts = candidate?.content?.parts || [];
-      // Skip model thinking parts so reasoning text never breaks JSON parsing
       const textParts = parts
         .filter(p => !p.thought && typeof p.text === 'string')
         .map(p => p.text);
@@ -1332,27 +1465,45 @@
         throw new Error('AI returned no recommendations.');
       }
 
-      const normalized = list
-        .filter(item => item && typeof item.title === 'string' && item.title.trim().length > 0)
-        .map(item => ({
-          title: item.title.trim(),
+      const seenTitles = new Set();
+      const normalized = [];
+
+      for (const item of list) {
+        if (!item || typeof item.title !== 'string') continue;
+        const title = item.title.trim();
+        if (!title) continue;
+
+        const titleKey = title.toLowerCase();
+        if (seenTitles.has(titleKey)) continue;
+
+        const resolvedService = resolveAllowedAiService(item.service, activeServices);
+        if (!resolvedService) continue;
+
+        const recObj = {
+          title,
           year: item.year ? String(item.year).trim() : '',
           type: item.type ? String(item.type).trim() : 'Title',
-          service: item.service ? String(item.service).trim() : state.services[0],
+          service: resolvedService,
           match_score: item.match_score ? String(item.match_score).trim() : '94%',
           audience_score: item.audience_score ? String(item.audience_score).trim() : '',
           synopsis: item.synopsis ? String(item.synopsis).trim() : '',
           tags: Array.isArray(item.tags) ? item.tags.slice(0, 4).map(t => String(t).trim()).filter(Boolean) : [],
           reason: item.reason ? String(item.reason).trim() : ''
-        }));
+        };
+
+        if (!isCandidateAllowed(recObj, activeServices)) continue;
+
+        seenTitles.add(titleKey);
+        normalized.push(recObj);
+      }
 
       if (normalized.length === 0) {
-        throw new Error('AI returned recommendations without valid titles.');
+        throw new Error('AI returned no titles matching your active base subscriptions.');
       }
       return normalized;
     }
 
-    async function requestSingleGeminiModel(model, promptText, geminiKey, parentSignal, useCompatFallback = false) {
+    async function requestSingleGeminiModel(model, promptText, activeServices, geminiKey, parentSignal, useCompatFallback = false) {
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model.id)}:generateContent?key=${encodeURIComponent(geminiKey)}`;
       const maxOutputTokens = model.maxOutputTokens || 4096;
 
@@ -1387,10 +1538,9 @@
         const err = new Error(apiMessage);
         err.status = res.status;
 
-        // If a model rejects thinkingConfig or responseSchema with HTTP 400, retry once with a minimal config
         if (res.status === 400 && !useCompatFallback && !isFatalGeminiError(err)) {
           console.warn(`Model ${model.id} rejected advanced config (${apiMessage}); retrying with standard JSON mode.`);
-          return requestSingleGeminiModel(model, promptText, geminiKey, parentSignal, true);
+          return requestSingleGeminiModel(model, promptText, activeServices, geminiKey, parentSignal, true);
         }
 
         if (res.status === 429) {
@@ -1402,11 +1552,11 @@
         throw err;
       }
 
-      const candidates = parseGeminiCandidates(res.json);
+      const candidates = parseGeminiCandidates(res.json, activeServices);
       return { candidates, modelId: model.id };
     }
 
-    async function racePrimaryAndHedge(primaryModel, hedgeModel, promptText, geminiKey, parentSignal, onStatus) {
+    async function racePrimaryAndHedge(primaryModel, hedgeModel, promptText, activeServices, geminiKey, parentSignal, onStatus) {
       const primaryLinked = createLinkedAbortController(parentSignal, 0);
       const hedgeLinked = createLinkedAbortController(parentSignal, 0);
 
@@ -1457,7 +1607,7 @@
           pendingCount++;
           onStatus(statusText);
 
-          requestSingleGeminiModel(hedgeModel, promptText, geminiKey, hedgeLinked.signal)
+          requestSingleGeminiModel(hedgeModel, promptText, activeServices, geminiKey, hedgeLinked.signal)
             .then(result => finishSuccess(result, primaryLinked, primaryModel.id))
             .catch(err => {
               pendingCount--;
@@ -1475,14 +1625,13 @@
 
         onStatus(`Finding matches with fast AI (${primaryModel.id})...`);
 
-        // If the primary model is slow past HEDGE_DELAY_MS, launch a backup model in parallel
         if (hedgeModel) {
           hedgeTimer = setTimeout(() => {
             startHedge(`Slow response — racing backup AI (${hedgeModel.id})...`);
           }, HEDGE_DELAY_MS);
         }
 
-        requestSingleGeminiModel(primaryModel, promptText, geminiKey, primaryLinked.signal)
+        requestSingleGeminiModel(primaryModel, promptText, activeServices, geminiKey, primaryLinked.signal)
           .then(result => finishSuccess(result, hedgeStarted ? hedgeLinked : null, null))
           .catch(err => {
             pendingCount--;
@@ -1498,7 +1647,6 @@
             console.warn(`Primary model ${primaryModel.id} failed:`, err.message);
             lastNonFatalError = err;
 
-            // Primary failed fast -> launch hedge immediately instead of waiting
             if (hedgeModel && !hedgeStarted) {
               startHedge(`Primary AI busy — switching to backup (${hedgeModel.id})...`);
             } else {
@@ -1508,19 +1656,17 @@
       });
     }
 
-    async function callGeminiWithResilience(promptText, geminiKey, parentSignal, onStatus) {
+    async function callGeminiWithResilience(promptText, activeServices, geminiKey, parentSignal, onStatus) {
       const models = getOrderedGeminiModels();
       let lastError = null;
 
-      // Step 1: Run top model with automatic hedged failover to #2 if slow or busy
       try {
-        return await racePrimaryAndHedge(models[0], models[1], promptText, geminiKey, parentSignal, onStatus);
+        return await racePrimaryAndHedge(models[0], models[1], promptText, activeServices, geminiKey, parentSignal, onStatus);
       } catch (err) {
         if (isFatalGeminiError(err) || (parentSignal && parentSignal.aborted)) throw err;
         lastError = err;
       }
 
-      // Step 2: Try any remaining models sequentially with bounded timeouts
       for (let i = 2; i < models.length; i++) {
         if (parentSignal && parentSignal.aborted) {
           const abortErr = new Error('Search cancelled.');
@@ -1530,7 +1676,7 @@
         const model = models[i];
         onStatus(`Backup busy — trying fallback AI (${model.id})...`);
         try {
-          return await requestSingleGeminiModel(model, promptText, geminiKey, parentSignal);
+          return await requestSingleGeminiModel(model, promptText, activeServices, geminiKey, parentSignal);
         } catch (err) {
           if (isFatalGeminiError(err) || (parentSignal && parentSignal.aborted)) throw err;
           markModelCooldown(model.id, err.cooldownMs || MODEL_ERROR_COOLDOWN_MS);
@@ -1571,25 +1717,6 @@
       safeStorageSet(WATCHMODE_CACHE_KEY, JSON.stringify(cacheObj));
     }
 
-    function matchUserService(sourceName, userServices) {
-      const sName = (sourceName || '').toLowerCase();
-      for (const userSrv of userServices) {
-        const key = userSrv.toLowerCase();
-        if (key === 'prime video') {
-          if (sName.includes('prime') || sName.includes('amazon')) return userSrv;
-        } else if (key === 'apple tv+') {
-          if (sName.includes('apple tv') || sName.includes('apple')) return userSrv;
-        } else if (key === 'max') {
-          if (sName === 'max' || sName.includes('hbo') || /\bmax\b/.test(sName)) return userSrv;
-        } else if (key === 'disney+') {
-          if (sName.includes('disney')) return userSrv;
-        } else if (sName.includes(key)) {
-          return userSrv;
-        }
-      }
-      return null;
-    }
-
     function pickBestWatchmodeTitleResult(results, rec) {
       if (!Array.isArray(results) || results.length === 0) return null;
       const wantSeries = /series|tv|show/i.test(rec.type || '');
@@ -1614,12 +1741,12 @@
       return best;
     }
 
-    async function lookupWatchmodeTitle(rec, watchmodeKey, budgetSignal, cache) {
+    async function lookupWatchmodeTitle(rec, activeServices, watchmodeKey, budgetSignal, cache) {
       const cacheKey = `${rec.title.toLowerCase().trim()}|${(rec.type || '').toLowerCase().trim()}`;
       const cached = cache[cacheKey];
 
       let detailsData = null;
-      if (cached) {
+      if (cached !== undefined) {
         detailsData = cached.data;
       } else {
         const searchUrl = `https://api.watchmode.com/v1/search/?apiKey=${encodeURIComponent(watchmodeKey)}&search_field=name&search_value=${encodeURIComponent(rec.title)}`;
@@ -1642,7 +1769,7 @@
         const bestMatch = pickBestWatchmodeTitleResult(sRes.json.title_results, rec);
         if (!bestMatch) {
           cache[cacheKey] = { ts: Date.now(), data: null };
-          return null;
+          return { status: 'unknown', title: rec.title };
         }
 
         const detailsUrl = `https://api.watchmode.com/v1/title/${encodeURIComponent(bestMatch.id)}/details/?apiKey=${encodeURIComponent(watchmodeKey)}&append_to_response=sources`;
@@ -1662,43 +1789,56 @@
           year: dRes.json.year ? String(dRes.json.year) : null,
           sources: Array.isArray(dRes.json.sources)
             ? dRes.json.sources
-                .filter(src => src && src.type === 'sub')
-                .map(src => ({ name: src.name || '', web_url: src.web_url || '' }))
+                .filter(isStrictWatchmodeSubSource)
+                .map(src => ({
+                  name: src.name || '',
+                  type: src.type || '',
+                  price: src.price ?? null,
+                  region: src.region || '',
+                  web_url: src.web_url || ''
+                }))
             : []
         };
         cache[cacheKey] = { ts: Date.now(), data: detailsData };
       }
 
-      if (!detailsData) return null;
+      if (!detailsData) {
+        return { status: 'unknown', title: rec.title };
+      }
 
-      for (const src of (detailsData.sources || [])) {
-        const matchedService = matchUserService(src.name, state.services);
-        if (matchedService) {
-          return {
+      const bestSource = selectBestActiveWatchmodeSource(detailsData.sources, activeServices);
+      if (bestSource) {
+        return {
+          status: 'verified',
+          title: rec.title,
+          pick: {
             ...rec,
-            service: matchedService,
-            watchUrl: src.web_url || rec.watchUrl || null,
+            service: bestSource.service,
+            watchUrl: bestSource.web_url || rec.watchUrl || null,
             posterUrl: detailsData.poster || null,
             year: detailsData.year || rec.year,
             verified: true
-          };
-        }
+          }
+        };
       }
-      return null;
+
+      // Confirmed in Watchmode, but not available via base subscription on any enabled service
+      return { status: 'rejected', title: rec.title };
     }
 
-    async function verifyWithWatchmode(candidates, watchmodeKey, parentSignal, onStatus) {
+    async function verifyWithWatchmode(candidates, activeServices, watchmodeKey, parentSignal, onStatus) {
       const budget = createLinkedAbortController(parentSignal, WATCHMODE_TOTAL_BUDGET_MS);
       const cache = loadWatchmodeCache();
       let cacheModified = false;
       const verifiedPicks = [];
+      const rejectedTitleSet = new Set();
       let notice = null;
 
       try {
         for (let offset = 0; offset < candidates.length && verifiedPicks.length < 4; offset += WATCHMODE_BATCH_SIZE) {
           if (budget.signal.aborted) {
             if (budget.didTimeout()) {
-              notice = 'Watchmode verification timed out — showing fast AI matches.';
+              notice = 'Watchmode verification timed out — showing available active-subscription matches.';
             }
             break;
           }
@@ -1714,9 +1854,9 @@
           const results = await Promise.allSettled(
             batch.map(async (rec) => {
               const beforeKeys = Object.keys(cache).length;
-              const verified = await lookupWatchmodeTitle(rec, watchmodeKey, budget.signal, cache);
+              const lookupResult = await lookupWatchmodeTitle(rec, activeServices, watchmodeKey, budget.signal, cache);
               if (Object.keys(cache).length !== beforeKeys) cacheModified = true;
-              return verified;
+              return lookupResult;
             })
           );
 
@@ -1731,8 +1871,13 @@
 
           for (const outcome of results) {
             if (outcome.status === 'fulfilled' && outcome.value) {
-              if (verifiedPicks.length < 4) {
-                verifiedPicks.push(outcome.value);
+              const res = outcome.value;
+              if (res.status === 'verified' && res.pick) {
+                if (verifiedPicks.length < 4) {
+                  verifiedPicks.push(res.pick);
+                }
+              } else if (res.status === 'rejected' && res.title) {
+                rejectedTitleSet.add(res.title.toLowerCase().trim());
               }
             } else if (outcome.status === 'rejected') {
               const err = outcome.reason;
@@ -1746,18 +1891,17 @@
           }
 
           if (fatalMsg) {
-            notice = `${fatalMsg} Showing fast AI matches instead.`;
+            notice = `${fatalMsg} Showing active-subscription AI matches instead.`;
             break;
           }
 
           if (budget.didTimeout()) {
-            notice = 'Watchmode took too long — showing available results without waiting.';
+            notice = 'Watchmode took too long — showing available active-subscription results.';
             break;
           }
 
-          // Circuit breaker: if every call in a full batch failed (e.g., CORS / outage), stop immediately
           if (networkErrorCount === batch.length && batch.length > 0) {
-            notice = 'Watchmode could not be reached from this browser — showing fast AI matches instead.';
+            notice = 'Watchmode could not be reached from this browser — showing active-subscription AI matches instead.';
             break;
           }
         }
@@ -1770,14 +1914,22 @@
         return { picks: verifiedPicks.slice(0, 4), notice };
       }
 
-      // Top up with top unverified AI candidates so the user always gets 4 crisp picks
-      const verifiedTitleSet = new Set(verifiedPicks.map(p => p.title.toLowerCase()));
-      const unverifiedFill = candidates.filter(c => !verifiedTitleSet.has(c.title.toLowerCase()));
+      // Only fall back to candidates not rejected by Watchmode AND strictly matching active subscriptions
+      const verifiedTitleSet = new Set(verifiedPicks.map(p => p.title.toLowerCase().trim()));
+      const unverifiedFill = candidates.filter(c => {
+        const key = c.title.toLowerCase().trim();
+        if (verifiedTitleSet.has(key) || rejectedTitleSet.has(key)) return false;
+        return isCandidateAllowed(c, activeServices);
+      });
+
       const picks = [...verifiedPicks, ...unverifiedFill].slice(0, 4);
 
-      if (!notice && verifiedPicks.length === 0) {
-        notice = 'Watchmode could not confirm exact catalog matches right now — showing top AI picks.';
+      if (!notice && verifiedPicks.length === 0 && picks.length > 0) {
+        notice = 'Watchmode could not confirm exact catalog matches right now — showing active-subscription AI picks.';
+      } else if (!notice && rejectedTitleSet.size > 0 && picks.length < 4) {
+        notice = 'Filtered out titles only available via rentals, paid add-ons, or unchecked subscriptions.';
       }
+
       return { picks, notice };
     }
 
@@ -1791,10 +1943,13 @@
         return;
       }
 
-      if (state.services.length === 0) {
+      const activeServices = getPrioritizedActiveServices();
+      if (activeServices.length === 0) {
         alert("Please select at least one active streaming service.");
         return;
       }
+
+      const excludedServices = SERVICE_PRIORITY.filter(srv => !activeServices.includes(srv));
 
       if (typeof navigator !== 'undefined' && navigator.onLine === false) {
         document.getElementById('resultsContainer').innerHTML = `
@@ -1807,7 +1962,6 @@
         return;
       }
 
-      // Cancel any in-flight search cleanly before starting a new one
       if (activeSearchController) {
         activeSearchController.abort('superseded');
       }
@@ -1843,7 +1997,6 @@
         }
       }, 100);
 
-      // Full client-side exclusion set guarantees zero repeats; prompt uses a bounded recent subset to stay fast
       const fullExcludedSet = new Set(
         [
           ...state.seenHistory,
@@ -1858,44 +2011,66 @@
         ...state.likedTitles.slice(0, 15)
       ]));
 
-      // Request small buffer (6 without Watchmode, 8 with Watchmode) for speed + zero-repeat resilience
-      const candidateCount = watchmodeKey ? 8 : 6;
+      const candidateCount = watchmodeKey ? 10 : 8;
 
       const promptText = [
-        'Recommend streaming titles with strong audience approval (Rotten Tomatoes Audience Score > 75%).',
-        `SUBSCRIPTIONS (base included only, no paid rentals): ${state.services.join(', ')}`,
+        'Recommend US streaming titles with strong audience approval (Rotten Tomatoes Audience Score > 75%).',
+        `ACTIVE SUBSCRIPTIONS ONLY (exact priority order — if a title is on multiple enabled services, assign the FIRST matching service in this list): ${activeServices.join(' > ')}`,
+        `STRICTLY FORBIDDEN SERVICES (never recommend titles from these): ${excludedServices.length ? excludedServices.join(', ') : 'Any service not listed above'}`,
+        'BASE SUBSCRIPTION ONLY: Never recommend Prime Video rentals, purchases, Amazon Video storefront titles, or paid Prime Video add-on channels (such as Paramount+ Amazon Channel, MGM+, STARZ, etc.). Only assign "Prime Video" if strictly included with a standard Prime subscription.',
         `FORMAT: ${state.mediaType}`,
         `ANCHOR FAVORITES: ${state.likedTitles.join(', ') || 'High quality entertainment'}`,
         `VIBES: ${state.vibes.join(', ') || 'Any'}`,
         `STRICT DEALBREAKERS (exclude): ${state.dealbreakers.join(', ') || 'None'}`,
         `DO NOT RECOMMEND ANY OF THESE TITLES: ${promptExcludedTitles.join(', ') || 'None'}`,
-        `Return exactly ${candidateCount} distinct recommendations as a JSON array.`,
+        `Return exactly ${candidateCount} distinct recommendations as a JSON array. Each "service" value must exactly match one of: ${activeServices.join(', ')}.`,
         'Keep synopsis and reason concise (1 crisp sentence each) and tags to 3 short words.'
       ].join('\n');
 
       try {
-        const aiResult = await callGeminiWithResilience(promptText, geminiKey, controller.signal, updateStatus);
+        const aiResult = await callGeminiWithResilience(promptText, activeServices, geminiKey, controller.signal, updateStatus);
 
-        // Secondary client-side filter against full exclusion history
-        let candidates = aiResult.candidates.filter(c => !fullExcludedSet.has(c.title.toLowerCase().trim()));
+        let candidates = aiResult.candidates.filter(c =>
+          !fullExcludedSet.has(c.title.toLowerCase().trim()) &&
+          isCandidateAllowed(c, activeServices)
+        );
         if (candidates.length === 0) {
-          candidates = aiResult.candidates;
+          candidates = aiResult.candidates.filter(c => isCandidateAllowed(c, activeServices));
         }
 
         let finalPicks = [];
         let statusNotice = null;
 
         if (watchmodeKey) {
-          const verified = await verifyWithWatchmode(candidates, watchmodeKey, controller.signal, updateStatus);
+          const verified = await verifyWithWatchmode(candidates, activeServices, watchmodeKey, controller.signal, updateStatus);
           finalPicks = verified.picks;
           statusNotice = verified.notice;
         } else {
           finalPicks = candidates.slice(0, 4);
         }
 
+        const activeSet = new Set(activeServices);
+        finalPicks = finalPicks.filter(pick =>
+          pick &&
+          activeSet.has(pick.service) &&
+          isCandidateAllowed(pick, activeServices)
+        );
+
         if (runId !== activeSearchRunId) return;
 
-        // Log newly displayed picks into seenHistory so the next run won't repeat them
+        if (finalPicks.length === 0) {
+          resultsContainer.innerHTML = `
+            <div class="card" style="border-left: 4px solid var(--accent-light);">
+              <h3 style="margin-top:0; color: var(--accent-light);">No Verified Active-Subscription Matches Found</h3>
+              <p style="font-size: 0.9rem; color: var(--text-muted);">
+                All candidates in this batch were filtered out because they required a rental, paid add-on channel, or an unchecked streaming service.
+              </p>
+              <button class="btn-retry" onclick="getRecommendations()">↻ Try Another Batch</button>
+            </div>
+          `;
+          return;
+        }
+
         finalPicks.forEach(pick => {
           if (!state.seenHistory.some(t => t.toLowerCase() === pick.title.toLowerCase())) {
             state.seenHistory.push(pick.title);
@@ -1943,6 +2118,35 @@
           loader.style.display = 'none';
         }
       }
+    }
+
+    function initApp() {
+      try {
+        loadState();
+        renderServices();
+        renderVibes();
+        renderTags();
+        renderMediaType();
+        renderWatchlist();
+        updateHistoryStatus();
+      } catch (err) {
+        console.error('StreamMatch initialization error:', err);
+        const rc = document.getElementById('resultsContainer');
+        if (rc) {
+          rc.innerHTML = `
+            <div class="card" style="border-left: 4px solid var(--danger);">
+              <h3 style="margin-top:0; color: var(--danger);">Initialization Error</h3>
+              <p style="font-size: 0.9rem;">${escapeHtml(err && err.message ? err.message : String(err))}</p>
+            </div>
+          `;
+        }
+      }
+    }
+
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', initApp);
+    } else {
+      initApp();
     }
   </script>
 </body>
