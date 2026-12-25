@@ -920,8 +920,12 @@
       'Underdog / Comeback Stories'
     ];
 
-    // Ordered fastest & highest-throughput first across 3 independent serving pools
+    // Ordered across independent serving pools: Gemini Helium leads with MINIMAL thinking
+    // hedged against ultra-fast Gemini 3.5 Flash-Lite, followed by Hydrogen, Gemini 3 Flash, and Gemma 4.
+    // gemini-4-hydrogen and gemini-3.8-flash require thinkingLevel >= 'LOW' and share maxOutputTokens
+    // between thinking and JSON output, so they use 8192.
     const GEMINI_MODELS = [
+      { id: 'gemini-helium',         thinkingLevel: 'MINIMAL', maxOutputTokens: 4096, timeoutMs: 13000 },
       { id: 'gemini-3.5-flash-lite', thinkingLevel: 'MINIMAL', maxOutputTokens: 4096, timeoutMs: 12000 },
       { id: 'gemini-4-hydrogen',     thinkingLevel: 'LOW',     maxOutputTokens: 8192, timeoutMs: 14000 },
       { id: 'gemini-3.6-flash',      thinkingLevel: 'MINIMAL', maxOutputTokens: 4096, timeoutMs: 14000 },
@@ -936,7 +940,6 @@
     const WATCHMODE_REQUEST_TIMEOUT_MS = 4500;
     const WATCHMODE_TOTAL_BUDGET_MS = 12000;
     const WATCHMODE_BATCH_SIZE = 4;
-    // Bumped to V3 to cache rich title metadata (synopsis, genres, ratings) shared by Discover & Find
     const WATCHMODE_CACHE_KEY = 'streamMatchWatchmodeCacheV3';
     const WATCHMODE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
     const WATCHMODE_CACHE_MAX_ENTRIES = 160;
@@ -1693,21 +1696,22 @@
       return normalized;
     }
 
-    async function requestSingleGeminiModel(model, promptText, activeServices, geminiKey, parentSignal, useCompatFallback = false) {
+    // compatStage:
+    //   0 = full config (responseSchema + thinkingConfig)
+    //   1 = drop responseSchema only, PRESERVING thinkingConfig so models do not fall back to HIGH/MEDIUM default thinking
+    //   2 = drop thinkingConfig only if stage 1 returned HTTP 400 with a thinking-specific error
+    async function requestSingleGeminiModel(model, promptText, activeServices, geminiKey, parentSignal, compatStage = 0) {
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model.id)}:generateContent?key=${encodeURIComponent(geminiKey)}`;
-      const maxOutputTokens = model.maxOutputTokens || 4096;
+      const baseTokens = model.maxOutputTokens || 4096;
+      const maxOutputTokens = compatStage >= 2 ? Math.max(baseTokens, 8192) : baseTokens;
+      const includeThinkingConfig = compatStage < 2 && Boolean(model.thinkingLevel);
 
-      const generationConfig = useCompatFallback
-        ? {
-            responseMimeType: 'application/json',
-            maxOutputTokens
-          }
-        : {
-            responseMimeType: 'application/json',
-            responseSchema: RECOMMENDATION_RESPONSE_SCHEMA,
-            maxOutputTokens,
-            ...(model.thinkingLevel ? { thinkingConfig: { thinkingLevel: model.thinkingLevel } } : {})
-          };
+      const generationConfig = {
+        responseMimeType: 'application/json',
+        maxOutputTokens,
+        ...(compatStage === 0 ? { responseSchema: RECOMMENDATION_RESPONSE_SCHEMA } : {}),
+        ...(includeThinkingConfig ? { thinkingConfig: { thinkingLevel: model.thinkingLevel } } : {})
+      };
 
       const res = await fetchJsonWithTimeout(
         url,
@@ -1728,9 +1732,15 @@
         const err = new Error(apiMessage);
         err.status = res.status;
 
-        if (res.status === 400 && !useCompatFallback && !isFatalGeminiError(err)) {
-          console.warn(`Model ${model.id} rejected advanced config (${apiMessage}); retrying with standard JSON mode.`);
-          return requestSingleGeminiModel(model, promptText, activeServices, geminiKey, parentSignal, true);
+        if (res.status === 400 && !isFatalGeminiError(err)) {
+          if (compatStage === 0) {
+            console.warn(`Model ${model.id} returned HTTP 400 (${apiMessage}); retrying without responseSchema while preserving thinkingConfig.`);
+            return requestSingleGeminiModel(model, promptText, activeServices, geminiKey, parentSignal, 1);
+          }
+          if (compatStage === 1 && includeThinkingConfig && /thinking/i.test(apiMessage)) {
+            console.warn(`Model ${model.id} rejected thinkingConfig (${apiMessage}); retrying without thinkingConfig.`);
+            return requestSingleGeminiModel(model, promptText, activeServices, geminiKey, parentSignal, 2);
+          }
         }
 
         if (res.status === 429) {
